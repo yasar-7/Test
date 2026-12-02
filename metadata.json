@@ -1,0 +1,6 @@
+{
+  "name": "Jarvis",
+  "description": "Personal voice-controlled AI assistant with offline wake-word detection, screen automation via AccessibilityService, and Gemini AI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

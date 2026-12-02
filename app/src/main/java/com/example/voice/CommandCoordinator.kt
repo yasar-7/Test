@@ -1,0 +1,264 @@
+package com.example.voice
+
+import android.graphics.Bitmap
+import android.util.Log
+import com.example.accessibility.JarvisAccessibilityService
+import com.example.ai.ActionExecutionResult
+import com.example.ai.JarvisLlmPlanner
+import com.example.ai.ScreenSnapshot
+import com.example.data.local.CommandLogEntity
+import com.example.data.prefs.JarvisPreferencesRepository
+import com.example.data.prefs.JarvisSettings
+import com.example.data.repo.AppPackageRepository
+import com.example.data.repo.CommandHistoryRepository
+import com.example.state.EnginePhase
+import com.example.state.JarvisStateBus
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+private const val TAG = "CommandCoordinator"
+
+class CommandCoordinator(
+    private val stateBus: JarvisStateBus,
+    private val ttsManager: JarvisTtsManager,
+    private val speechListener: SpeechCommandListener,
+    private val llmPlanner: JarvisLlmPlanner,
+    private val appRepo: AppPackageRepository,
+    private val historyRepo: CommandHistoryRepository,
+    private val prefsRepo: JarvisPreferencesRepository
+) {
+    private val pipelineMutex = Mutex()
+    private var wakeEngineRef: WakeWordEngine? = null
+
+    fun attachWakeEngine(engine: WakeWordEngine?) {
+        wakeEngineRef = engine
+    }
+
+    suspend fun handleWakeAndListen() {
+        pipelineMutex.withLock {
+            val settings = prefsRepo.settings.first()
+            wakeEngineRef?.setPausedForCommand(true)
+            try {
+                stateBus.setPhase(EnginePhase.GREETING, "I hear you, boss")
+                WakeChimePlayer.playChime()
+                if (settings.speakResponses) {
+                    ttsManager.speakAndAwait("I hear you, boss", speechRate = settings.ttsRate)
+                }
+
+                stateBus.setPhase(EnginePhase.LISTENING_COMMAND, "Listening for command...")
+                val speechResult = speechListener.listenOnce(
+                    preferOffline = settings.preferOfflineSpeech,
+                    timeoutMs = 8500L,
+                    onRmsLevel = { stateBus.setAudioLevel(it) }
+                )
+
+                val transcript = speechResult.getOrNull()
+                if (transcript.isNullOrBlank()) {
+                    val err = speechResult.exceptionOrNull()?.message ?: "Didn't hear a command."
+                    stateBus.setPhase(EnginePhase.ERROR, err)
+                    if (settings.speakResponses) {
+                        ttsManager.speakAndAwait("I didn't catch that, boss.", settings.ttsRate)
+                    }
+                    delay(1200L)
+                    restoreIdlePhase()
+                    return
+                }
+
+                executeCommandInternal(transcript, settings)
+            } finally {
+                wakeEngineRef?.setPausedForCommand(false)
+            }
+        }
+    }
+
+    suspend fun handleManualVoiceCommand() {
+        pipelineMutex.withLock {
+            val settings = prefsRepo.settings.first()
+            wakeEngineRef?.setPausedForCommand(true)
+            try {
+                stateBus.setPhase(EnginePhase.GREETING, "I hear you, boss")
+                WakeChimePlayer.playChime()
+                if (settings.speakResponses) {
+                    ttsManager.speakAndAwait("I hear you, boss", speechRate = settings.ttsRate)
+                }
+
+                stateBus.setPhase(EnginePhase.LISTENING_COMMAND, "Listening for command...")
+                val speechResult = speechListener.listenOnce(
+                    preferOffline = settings.preferOfflineSpeech,
+                    timeoutMs = 8500L,
+                    onRmsLevel = { stateBus.setAudioLevel(it) }
+                )
+
+                val transcript = speechResult.getOrNull()
+                if (transcript.isNullOrBlank()) {
+                    val err = speechResult.exceptionOrNull()?.message ?: "No speech detected."
+                    stateBus.setPhase(EnginePhase.ERROR, err)
+                    delay(1500L)
+                    restoreIdlePhase()
+                    return
+                }
+
+                executeCommandInternal(transcript, settings)
+            } finally {
+                wakeEngineRef?.setPausedForCommand(false)
+            }
+        }
+    }
+
+    suspend fun handleTextCommand(commandText: String) {
+        val cleaned = commandText.trim()
+        if (cleaned.isEmpty()) return
+        pipelineMutex.withLock {
+            val settings = prefsRepo.settings.first()
+            executeCommandInternal(cleaned, settings)
+        }
+    }
+
+    private suspend fun executeCommandInternal(command: String, settings: JarvisSettings) {
+        val startTime = System.currentTimeMillis()
+        appRepo.ensureIndexed()
+
+        stateBus.update {
+            it.copy(
+                lastCommand = command,
+                lastExecutions = emptyList(),
+                lastError = null
+            )
+        }
+
+        val allResults = mutableListOf<ActionExecutionResult>()
+        val rawPlans = mutableListOf<String>()
+        var finalReply = ""
+        var usedScreenshot = false
+        var activePkg = "none"
+        var failureMessage: String? = null
+
+        val maxSteps = settings.maxStepsPerCommand.coerceIn(1, 5)
+        for (step in 0 until maxSteps) {
+            stateBus.setPhase(
+                EnginePhase.THINKING,
+                if (step == 0) "Analyzing screen & planning..." else "Planning step ${step + 1}..."
+            )
+
+            val accessibility = JarvisAccessibilityService.instance
+            val snapshot = accessibility?.captureCompactScreen()
+                ?: ScreenSnapshot(packageName = "accessibility_disabled", elements = emptyList())
+            activePkg = snapshot.packageName
+
+            var fallbackBitmap: Bitmap? = null
+            if (accessibility != null && snapshot.isTreeEmpty) {
+                fallbackBitmap = accessibility.captureFallbackScreenshotIfEmpty()
+                if (fallbackBitmap != null) {
+                    usedScreenshot = true
+                }
+            }
+
+            val planResult = try {
+                llmPlanner.planNextStep(
+                    command = command,
+                    screenPrompt = snapshot.toCompactPrompt(),
+                    installedAppsHint = appRepo.getTopAppHints(),
+                    stepIndex = step,
+                    previousActionsSummary = allResults.joinToString("; ") {
+                        "${it.action.action.wireName}(${it.action.target}) -> ${it.detail}"
+                    },
+                    fallbackScreenshot = fallbackBitmap
+                )
+            } finally {
+                fallbackBitmap?.recycle()
+            }
+
+            val plan = planResult.getOrElse { error ->
+                failureMessage = error.localizedMessage ?: "Planning failed."
+                break
+            }
+
+            rawPlans.add(plan.rawJson)
+            finalReply = plan.spokenReply
+
+            if (plan.actions.isNotEmpty()) {
+                stateBus.setPhase(
+                    EnginePhase.EXECUTING,
+                    "Running ${plan.actions.size} action(s)..."
+                )
+                for (plannedAction in plan.actions) {
+                    val result = if (accessibility != null) {
+                        accessibility.executeAction(plannedAction, snapshot, appRepo)
+                    } else if (plannedAction.action.wireName == "open_app") {
+                        val (ok, msg) = appRepo.launchApp(plannedAction.target.ifBlank { plannedAction.text })
+                        ActionExecutionResult(plannedAction, ok, msg)
+                    } else {
+                        ActionExecutionResult(
+                            plannedAction,
+                            false,
+                            "Enable Jarvis Accessibility Service to execute ${plannedAction.action.wireName}"
+                        )
+                    }
+                    allResults.add(result)
+                    stateBus.update { it.copy(lastExecutions = allResults.toList()) }
+                    delay(260L)
+                }
+            }
+
+            if (plan.done || plan.actions.isEmpty()) {
+                break
+            }
+            delay(500L)
+        }
+
+        val durationMs = System.currentTimeMillis() - startTime
+        val succeeded = failureMessage == null && allResults.all { it.success }
+
+        if (failureMessage != null) {
+            stateBus.update {
+                it.copy(
+                    phase = EnginePhase.ERROR,
+                    statusDetail = failureMessage,
+                    lastError = failureMessage,
+                    usedScreenshotFallback = usedScreenshot
+                )
+            }
+            if (settings.speakResponses) {
+                ttsManager.speakAndAwait(failureMessage, settings.ttsRate)
+            }
+        } else {
+            val replyToSpeak = finalReply.ifBlank { "Done, boss." }
+            stateBus.update {
+                it.copy(
+                    lastSpokenReply = replyToSpeak,
+                    lastRawJson = rawPlans.lastOrNull().orEmpty(),
+                    lastExecutions = allResults.toList(),
+                    usedScreenshotFallback = usedScreenshot,
+                    statusDetail = replyToSpeak
+                )
+            }
+            if (settings.speakResponses) {
+                ttsManager.speakAndAwait(replyToSpeak, settings.ttsRate)
+            }
+            restoreIdlePhase()
+        }
+
+        historyRepo.record(
+            CommandLogEntity(
+                commandText = command,
+                activePackage = activePkg,
+                actionsJson = rawPlans.lastOrNull().orEmpty(),
+                spokenReply = failureMessage ?: finalReply,
+                succeeded = succeeded,
+                durationMs = durationMs,
+                usedScreenshot = usedScreenshot,
+                errorMessage = failureMessage
+            )
+        )
+    }
+
+    private fun restoreIdlePhase() {
+        val running = stateBus.state.value.serviceRunning
+        stateBus.setPhase(
+            if (running) EnginePhase.WAKE_LISTENING else EnginePhase.STANDBY,
+            if (running) "Listening for \"Hey Jarvis\"" else "Wake engine paused"
+        )
+    }
+}

@@ -1,0 +1,163 @@
+package com.example.ui
+
+import android.Manifest
+import android.app.Application
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.provider.Settings
+import android.text.TextUtils
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.JarvisApplication
+import com.example.accessibility.JarvisAccessibilityService
+import com.example.data.local.AppPackageEntity
+import com.example.data.local.CommandLogEntity
+import com.example.data.prefs.JarvisSettings
+import com.example.service.JarvisForegroundService
+import com.example.state.JarvisLiveState
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+data class SystemReadiness(
+    val hasMicPermission: Boolean = false,
+    val hasNotificationPermission: Boolean = true,
+    val accessibilityEnabled: Boolean = false
+)
+
+class JarvisViewModel(application: Application) : AndroidViewModel(application) {
+    private val app = application as JarvisApplication
+
+    val liveState: StateFlow<JarvisLiveState> = app.stateBus.state
+
+    val settings: StateFlow<JarvisSettings> = app.prefsRepo.settings
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), JarvisSettings())
+
+    val cachedApps: StateFlow<List<AppPackageEntity>> = app.appPackageRepo.cachedApps
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    val commandLogs: StateFlow<List<CommandLogEntity>> = app.historyRepo.recentLogs
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    private val _readiness = MutableStateFlow(SystemReadiness())
+    val readiness: StateFlow<SystemReadiness> = _readiness.asStateFlow()
+
+    private val _indexBanner = MutableStateFlow<String?>(null)
+    val indexBanner: StateFlow<String?> = _indexBanner.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            app.appPackageRepo.ensureIndexed()
+        }
+        refreshReadiness()
+    }
+
+    fun refreshReadiness() {
+        val ctx = app.applicationContext
+        val mic = ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        val notif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        val a11y = isAccessibilityEnabled(ctx) || JarvisAccessibilityService.instance != null
+        app.stateBus.setAccessibilityConnected(a11y)
+        _readiness.value = SystemReadiness(
+            hasMicPermission = mic,
+            hasNotificationPermission = notif,
+            accessibilityEnabled = a11y
+        )
+    }
+
+    fun toggleWakeService() {
+        refreshReadiness()
+        if (!readiness.value.hasMicPermission) return
+        if (liveState.value.serviceRunning) {
+            JarvisForegroundService.stop(app)
+        } else {
+            JarvisForegroundService.start(app)
+        }
+    }
+
+    fun triggerVoiceCommand() {
+        viewModelScope.launch {
+            app.commandCoordinator.handleManualVoiceCommand()
+        }
+    }
+
+    fun submitTextCommand(command: String) {
+        viewModelScope.launch {
+            app.commandCoordinator.handleTextCommand(command)
+        }
+    }
+
+    fun captureScreenNow() {
+        val service = JarvisAccessibilityService.instance
+        if (service != null) {
+            service.captureCompactScreen()
+        } else {
+            _indexBanner.value = "Enable Jarvis Accessibility Service first to inspect screen nodes."
+        }
+    }
+
+    fun refreshAppIndex() {
+        viewModelScope.launch {
+            val count = app.appPackageRepo.refreshAppIndex()
+            _indexBanner.value = "Indexed $count launchable apps into local cache."
+        }
+    }
+
+    fun clearBanner() {
+        _indexBanner.value = null
+    }
+
+    fun clearHistory() {
+        viewModelScope.launch {
+            app.historyRepo.clearAll()
+        }
+    }
+
+    fun updateWakeSensitivity(value: Float) {
+        viewModelScope.launch { app.prefsRepo.setWakeSensitivity(value) }
+    }
+
+    fun updatePreferOfflineSpeech(enabled: Boolean) {
+        viewModelScope.launch { app.prefsRepo.setPreferOfflineSpeech(enabled) }
+    }
+
+    fun updateSpeakResponses(enabled: Boolean) {
+        viewModelScope.launch { app.prefsRepo.setSpeakResponses(enabled) }
+    }
+
+    fun updateTtsRate(rate: Float) {
+        viewModelScope.launch { app.prefsRepo.setTtsRate(rate) }
+    }
+
+    fun updateMaxSteps(steps: Int) {
+        viewModelScope.launch { app.prefsRepo.setMaxSteps(steps) }
+    }
+
+    private fun isAccessibilityEnabled(context: Context): Boolean {
+        val expectedComponent = "${context.packageName}/${JarvisAccessibilityService::class.java.name}"
+        val enabledServices = Settings.Secure.getString(
+            context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        ) ?: return false
+        val splitter = TextUtils.SimpleStringSplitter(':')
+        splitter.setString(enabledServices)
+        while (splitter.hasNext()) {
+            val component = splitter.next()
+            if (component.equals(expectedComponent, ignoreCase = true)) {
+                return true
+            }
+        }
+        return false
+    }
+}
