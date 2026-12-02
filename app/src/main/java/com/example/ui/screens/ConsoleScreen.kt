@@ -751,7 +751,9 @@ private fun ExecutionTelemetryCard(liveState: JarvisLiveState) {
                     color = ArcCyan
                 )
                 Text(
-                    text = if (liveState.usedScreenshotFallback) "EMPTY-TREE SCREENSHOT" else "${liveState.taskSteps.size} STEPS",
+                    text = liveState.screenAnalysisLayer.ifBlank {
+                        if (liveState.usedScreenshotFallback) "LAYER 3 (VISION)" else "${liveState.taskSteps.size} STEPS"
+                    }.uppercase(),
                     style = MaterialTheme.typography.labelSmall,
                     color = if (liveState.usedScreenshotFallback) AmberWarning else EmeraldActive
                 )

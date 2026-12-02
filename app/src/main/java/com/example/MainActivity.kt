@@ -150,6 +150,9 @@ private fun JarvisAppRoot(
     val bannerMessage by viewModel.indexBanner.collectAsStateWithLifecycle()
     val apiKeyStatus by viewModel.apiKeyStatus.collectAsStateWithLifecycle()
     val isVerifyingKey by viewModel.isVerifyingKey.collectAsStateWithLifecycle()
+    val probeProgress by viewModel.probeProgress.collectAsStateWithLifecycle()
+    val showUnknownPrefixNotice by viewModel.showUnknownPrefixNotice.collectAsStateWithLifecycle()
+    val manualSetupReport by viewModel.manualSetupReport.collectAsStateWithLifecycle()
     val localLlmStatus by viewModel.localLlmStatus.collectAsStateWithLifecycle()
     val installedLocalModels by viewModel.installedLocalModels.collectAsStateWithLifecycle()
     val localLlmMessage by viewModel.localLlmMessage.collectAsStateWithLifecycle()
@@ -398,19 +401,34 @@ private fun JarvisAppRoot(
                                 settings = settings,
                                 apiKeyStatus = apiKeyStatus,
                                 isVerifyingKey = isVerifyingKey,
+                                probeProgress = probeProgress,
+                                showUnknownPrefixNotice = showUnknownPrefixNotice,
+                                manualSetupReport = manualSetupReport,
                                 localLlmStatus = localLlmStatus,
                                 localModelPresets = viewModel.localModelPresets,
                                 installedLocalModels = installedLocalModels,
                                 localLlmMessage = localLlmMessage,
-                                onSaveAndTestKey = { id, label, prov, key, url, prefModel ->
-                                    viewModel.saveAndTestApiKey(id, label, prov, key, url, prefModel)
+                                onSubmitKeyForDetection = { id, label, prov, key, url, auth, tier, prefModel ->
+                                    viewModel.submitPastedKeyForDetection(id, label, prov, key, url, auth, tier, prefModel)
+                                },
+                                onConfirmUnknownPrefixProbe = { viewModel.confirmUnknownPrefixProbe() },
+                                onDismissUnknownPrefixNotice = { viewModel.dismissUnknownPrefixNotice() },
+                                onTestManualEndpoint = { id, label, key, url, auth, tier, model ->
+                                    viewModel.testManualEndpoint(id, label, key, url, auth, tier, model)
                                 },
                                 onTestSavedKey = { viewModel.testSavedKey(it) },
                                 onRefreshModelsForKey = { viewModel.refreshModelsForKey(it) },
                                 onSelectActiveKey = { viewModel.selectActiveApiKey(it) },
                                 onSelectModelForKey = { id, m -> viewModel.selectModelForKey(id, m) },
                                 onToggleKeyEnabled = { id, enabled -> viewModel.toggleKeyEnabled(id, enabled) },
+                                onUpdateKeyTier = { id, tier -> viewModel.updateKeyTier(id, tier) },
+                                onMoveKeyPriority = { id, delta -> viewModel.moveKeyPriority(id, delta) },
+                                onClearKeyStatusFlags = { viewModel.clearKeyStatusFlags(it) },
                                 onDeleteKey = { viewModel.deleteApiKey(it) },
+                                onAllowPaidApisChange = { viewModel.updateAllowPaidApis(it) },
+                                onDailyCallCapChange = { viewModel.updateDailyCallCap(it) },
+                                onDailyPaidCallCapChange = { viewModel.updateDailyPaidCallCap(it) },
+                                onDailyPaidSpendLimitChange = { viewModel.updateDailyPaidSpendLimitUsd(it) },
                                 onDownloadPreset = { viewModel.downloadLocalModelPreset(it) },
                                 onPickLocalModelFile = {
                                     modelPickerLauncher.launch(arrayOf("application/octet-stream", "*/*"))

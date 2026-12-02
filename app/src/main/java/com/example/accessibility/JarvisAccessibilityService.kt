@@ -266,7 +266,17 @@ class JarvisAccessibilityService : AccessibilityService() {
         return parts.joinToString(" • ")
     }
 
-    suspend fun captureFallbackScreenshotIfEmpty(activePackage: String = "unknown"): Bitmap? {
+    data class ScreenshotWithMetrics(
+        val bitmap: Bitmap,
+        val scaleBackX: Float,
+        val scaleBackY: Float
+    )
+
+    fun publishSnapshot(snapshot: ScreenSnapshot) {
+        (application as? JarvisApplication)?.stateBus?.updateSnapshot(snapshot)
+    }
+
+    suspend fun captureFallbackScreenshotWithMetrics(activePackage: String = "unknown"): ScreenshotWithMetrics? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
         if (!isForegroundAppAllowed(activePackage)) {
             Log.i(TAG, "Skipping fallback screenshot: $activePackage is OFF in App Access Manager")
@@ -289,14 +299,16 @@ class JarvisAccessibilityService : AccessibilityService() {
                                     if (cont.isActive) cont.resume(null)
                                     return
                                 }
+                                val origW = hwBitmap.width.coerceAtLeast(1)
+                                val origH = hwBitmap.height.coerceAtLeast(1)
                                 val maxWidth = 720
-                                val scale = if (hwBitmap.width > maxWidth) {
-                                    maxWidth.toFloat() / hwBitmap.width.toFloat()
+                                val scale = if (origW > maxWidth) {
+                                    maxWidth.toFloat() / origW.toFloat()
                                 } else {
                                     1f
                                 }
-                                val targetW = (hwBitmap.width * scale).toInt().coerceAtLeast(1)
-                                val targetH = (hwBitmap.height * scale).toInt().coerceAtLeast(1)
+                                val targetW = (origW * scale).toInt().coerceAtLeast(1)
+                                val targetH = (origH * scale).toInt().coerceAtLeast(1)
                                 val soft = hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
                                 hwBitmap.recycle()
                                 val scaled = if (scale < 0.99f && soft != null) {
@@ -306,7 +318,18 @@ class JarvisAccessibilityService : AccessibilityService() {
                                 } else {
                                     soft
                                 }
-                                if (cont.isActive) cont.resume(scaled) else scaled?.recycle()
+                                if (scaled != null && cont.isActive) {
+                                    cont.resume(
+                                        ScreenshotWithMetrics(
+                                            bitmap = scaled,
+                                            scaleBackX = origW.toFloat() / scaled.width.toFloat(),
+                                            scaleBackY = origH.toFloat() / scaled.height.toFloat()
+                                        )
+                                    )
+                                } else {
+                                    scaled?.recycle()
+                                    if (cont.isActive) cont.resume(null)
+                                }
                             } catch (e: Exception) {
                                 Log.e(TAG, "Screenshot conversion failed", e)
                                 if (cont.isActive) cont.resume(null)

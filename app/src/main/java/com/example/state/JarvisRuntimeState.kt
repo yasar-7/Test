@@ -35,6 +35,7 @@ data class JarvisLiveState(
     val taskSteps: List<TaskStepEntry> = emptyList(),
     val latestSnapshot: ScreenSnapshot? = null,
     val usedScreenshotFallback: Boolean = false,
+    val screenAnalysisLayer: String = "",
     val lastError: String? = null,
     val statusDetail: String = "Wake engine paused"
 )

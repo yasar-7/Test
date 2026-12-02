@@ -29,23 +29,153 @@ enum class ListeningMode(
     }
 }
 
+enum class KeyTier(val label: String) {
+    FREE("FREE"),
+    PAID("PAID"),
+    UNKNOWN("UNKNOWN");
+
+    companion object {
+        fun fromName(name: String?): KeyTier {
+            return entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: UNKNOWN
+        }
+    }
+}
+
+enum class AuthStyle(val label: String) {
+    BEARER("Bearer"),
+    X_GOOG_API_KEY("x-goog-api-key"),
+    ANTHROPIC_X_API_KEY("x-api-key");
+
+    companion object {
+        fun fromName(name: String?): AuthStyle {
+            return entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: BEARER
+        }
+    }
+}
+
 enum class AiProvider(
     val label: String,
     val defaultModel: String,
-    val defaultBaseUrl: String
+    val defaultBaseUrl: String,
+    val keyPrefixes: List<String>,
+    val defaultTier: KeyTier,
+    val defaultAuthStyle: AuthStyle
 ) {
-    AUTO("Auto-Detect", "gemini-3.5-flash-lite", ""),
-    GEMINI("Gemini", "gemini-3.5-flash-lite", "https://generativelanguage.googleapis.com/v1beta"),
-    OPENAI("OpenAI", "gpt-4o-mini", "https://api.openai.com/v1"),
-    GROQ("Groq", "llama-3.3-70b-versatile", "https://api.groq.com/openai/v1"),
-    OPENROUTER("OpenRouter", "google/gemini-3.5-flash-lite", "https://openrouter.ai/api/v1"),
-    ANTHROPIC("Anthropic", "claude-3-5-haiku-latest", "https://api.anthropic.com/v1"),
-    CUSTOM("Custom URL", "", "https://api.openai.com/v1");
+    AUTO(
+        label = "Auto-Detect",
+        defaultModel = "",
+        defaultBaseUrl = "",
+        keyPrefixes = emptyList(),
+        defaultTier = KeyTier.UNKNOWN,
+        defaultAuthStyle = AuthStyle.BEARER
+    ),
+    GEMINI(
+        label = "Google Gemini",
+        defaultModel = "gemini-3.5-flash-lite",
+        defaultBaseUrl = "https://generativelanguage.googleapis.com/v1beta",
+        keyPrefixes = listOf("AIza", "AQ."),
+        defaultTier = KeyTier.FREE,
+        defaultAuthStyle = AuthStyle.X_GOOG_API_KEY
+    ),
+    OPENROUTER(
+        label = "OpenRouter",
+        defaultModel = "",
+        defaultBaseUrl = "https://openrouter.ai/api/v1",
+        keyPrefixes = listOf("sk-or-"),
+        defaultTier = KeyTier.FREE,
+        defaultAuthStyle = AuthStyle.BEARER
+    ),
+    GROQ(
+        label = "Groq",
+        defaultModel = "",
+        defaultBaseUrl = "https://api.groq.com/openai/v1",
+        keyPrefixes = listOf("gsk_"),
+        defaultTier = KeyTier.FREE,
+        defaultAuthStyle = AuthStyle.BEARER
+    ),
+    CEREBRAS(
+        label = "Cerebras",
+        defaultModel = "",
+        defaultBaseUrl = "https://api.cerebras.ai/v1",
+        keyPrefixes = listOf("csk-"),
+        defaultTier = KeyTier.FREE,
+        defaultAuthStyle = AuthStyle.BEARER
+    ),
+    MISTRAL(
+        label = "Mistral",
+        defaultModel = "",
+        defaultBaseUrl = "https://api.mistral.ai/v1",
+        keyPrefixes = emptyList(),
+        defaultTier = KeyTier.FREE,
+        defaultAuthStyle = AuthStyle.BEARER
+    ),
+    NVIDIA_NIM(
+        label = "NVIDIA NIM",
+        defaultModel = "",
+        defaultBaseUrl = "https://integrate.api.nvidia.com/v1",
+        keyPrefixes = listOf("nvapi-"),
+        defaultTier = KeyTier.FREE,
+        defaultAuthStyle = AuthStyle.BEARER
+    ),
+    HUGGING_FACE(
+        label = "Hugging Face",
+        defaultModel = "",
+        defaultBaseUrl = "https://router.huggingface.co/v1",
+        keyPrefixes = listOf("hf_"),
+        defaultTier = KeyTier.FREE,
+        defaultAuthStyle = AuthStyle.BEARER
+    ),
+    GITHUB_MODELS(
+        label = "GitHub Models",
+        defaultModel = "",
+        defaultBaseUrl = "https://models.inference.ai.azure.com",
+        keyPrefixes = listOf("ghp_", "github_pat_"),
+        defaultTier = KeyTier.FREE,
+        defaultAuthStyle = AuthStyle.BEARER
+    ),
+    OPENAI(
+        label = "OpenAI",
+        defaultModel = "",
+        defaultBaseUrl = "https://api.openai.com/v1",
+        keyPrefixes = listOf("sk-"),
+        defaultTier = KeyTier.PAID,
+        defaultAuthStyle = AuthStyle.BEARER
+    ),
+    ANTHROPIC(
+        label = "Anthropic",
+        defaultModel = "",
+        defaultBaseUrl = "https://api.anthropic.com/v1",
+        keyPrefixes = listOf("sk-ant-"),
+        defaultTier = KeyTier.PAID,
+        defaultAuthStyle = AuthStyle.ANTHROPIC_X_API_KEY
+    ),
+    CUSTOM(
+        label = "Custom Endpoint",
+        defaultModel = "",
+        defaultBaseUrl = "",
+        keyPrefixes = emptyList(),
+        defaultTier = KeyTier.UNKNOWN,
+        defaultAuthStyle = AuthStyle.BEARER
+    );
 
     companion object {
         fun fromName(name: String?): AiProvider {
             return entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: AUTO
         }
+
+        /**
+         * All FREE preset providers usable for probing when an unknown-prefix key is entered.
+         */
+        fun freePresetProbeOrder(): List<AiProvider> = listOf(
+            GEMINI,
+            OPENROUTER,
+            GROQ,
+            CEREBRAS,
+            MISTRAL,
+            NVIDIA_NIM,
+            HUGGING_FACE,
+            GITHUB_MODELS
+        )
     }
 }
 
@@ -67,7 +197,13 @@ data class JarvisSettings(
     val localLlmModelPath: String = "",
     val localLlmPresetId: String = "qwen3_0_6b",
     val useLocalLlmFallback: Boolean = true,
-    val onboardingDismissed: Boolean = false
+    val onboardingDismissed: Boolean = false,
+    val allowPaidApis: Boolean = false,
+    val dailyCallCap: Int = 150,
+    val dailyPaidCallCap: Int = 25,
+    val dailyPaidSpendLimitUsd: Float = 1.0f,
+    val paidWarningConfirmed: Boolean = false,
+    val unknownPrefixNoticeAccepted: Boolean = false
 )
 
 class JarvisPreferencesRepository(private val context: Context) {
@@ -90,6 +226,12 @@ class JarvisPreferencesRepository(private val context: Context) {
         val LOCAL_LLM_PRESET_ID = stringPreferencesKey("local_llm_preset_id")
         val USE_LOCAL_LLM_FALLBACK = booleanPreferencesKey("use_local_llm_fallback")
         val ONBOARDING_DISMISSED = booleanPreferencesKey("onboarding_dismissed")
+        val ALLOW_PAID_APIS = booleanPreferencesKey("allow_paid_apis")
+        val DAILY_CALL_CAP = intPreferencesKey("daily_call_cap")
+        val DAILY_PAID_CALL_CAP = intPreferencesKey("daily_paid_call_cap")
+        val DAILY_PAID_SPEND_LIMIT = floatPreferencesKey("daily_paid_spend_limit_usd")
+        val PAID_WARNING_CONFIRMED = booleanPreferencesKey("paid_warning_confirmed")
+        val UNKNOWN_PREFIX_NOTICE_ACCEPTED = booleanPreferencesKey("unknown_prefix_notice_accepted")
     }
 
     val settings: Flow<JarvisSettings> = context.jarvisDataStore.data.map { prefs ->
@@ -111,7 +253,13 @@ class JarvisPreferencesRepository(private val context: Context) {
             localLlmModelPath = prefs[Keys.LOCAL_LLM_MODEL_PATH] ?: "",
             localLlmPresetId = prefs[Keys.LOCAL_LLM_PRESET_ID] ?: "qwen3_0_6b",
             useLocalLlmFallback = prefs[Keys.USE_LOCAL_LLM_FALLBACK] ?: true,
-            onboardingDismissed = prefs[Keys.ONBOARDING_DISMISSED] ?: false
+            onboardingDismissed = prefs[Keys.ONBOARDING_DISMISSED] ?: false,
+            allowPaidApis = prefs[Keys.ALLOW_PAID_APIS] ?: false,
+            dailyCallCap = (prefs[Keys.DAILY_CALL_CAP] ?: 150).coerceIn(5, 2000),
+            dailyPaidCallCap = (prefs[Keys.DAILY_PAID_CALL_CAP] ?: 25).coerceIn(1, 500),
+            dailyPaidSpendLimitUsd = (prefs[Keys.DAILY_PAID_SPEND_LIMIT] ?: 1.0f).coerceIn(0.1f, 100f),
+            paidWarningConfirmed = prefs[Keys.PAID_WARNING_CONFIRMED] ?: false,
+            unknownPrefixNoticeAccepted = prefs[Keys.UNKNOWN_PREFIX_NOTICE_ACCEPTED] ?: false
         )
     }
 
@@ -165,14 +313,8 @@ class JarvisPreferencesRepository(private val context: Context) {
         }
     }
 
-    suspend fun setAiProvider(provider: AiProvider) {
-        context.jarvisDataStore.edit { it[Keys.AI_PROVIDER] = provider.name }
-    }
-
     suspend fun clearLegacyApiKey() {
-        context.jarvisDataStore.edit {
-            it[Keys.CUSTOM_API_KEY] = ""
-        }
+        context.jarvisDataStore.edit { it[Keys.CUSTOM_API_KEY] = "" }
     }
 
     suspend fun setOfflineFirstMode(enabled: Boolean) {
@@ -204,5 +346,29 @@ class JarvisPreferencesRepository(private val context: Context) {
 
     suspend fun setOnboardingDismissed(dismissed: Boolean) {
         context.jarvisDataStore.edit { it[Keys.ONBOARDING_DISMISSED] = dismissed }
+    }
+
+    suspend fun setAllowPaidApis(enabled: Boolean) {
+        context.jarvisDataStore.edit { it[Keys.ALLOW_PAID_APIS] = enabled }
+    }
+
+    suspend fun setDailyCallCap(cap: Int) {
+        context.jarvisDataStore.edit { it[Keys.DAILY_CALL_CAP] = cap.coerceIn(5, 2000) }
+    }
+
+    suspend fun setDailyPaidCallCap(cap: Int) {
+        context.jarvisDataStore.edit { it[Keys.DAILY_PAID_CALL_CAP] = cap.coerceIn(1, 500) }
+    }
+
+    suspend fun setDailyPaidSpendLimitUsd(limitUsd: Float) {
+        context.jarvisDataStore.edit { it[Keys.DAILY_PAID_SPEND_LIMIT] = limitUsd.coerceIn(0.1f, 100f) }
+    }
+
+    suspend fun setPaidWarningConfirmed(confirmed: Boolean) {
+        context.jarvisDataStore.edit { it[Keys.PAID_WARNING_CONFIRMED] = confirmed }
+    }
+
+    suspend fun setUnknownPrefixNoticeAccepted(accepted: Boolean) {
+        context.jarvisDataStore.edit { it[Keys.UNKNOWN_PREFIX_NOTICE_ACCEPTED] = accepted }
     }
 }

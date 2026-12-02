@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -18,19 +19,24 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -54,7 +60,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -68,12 +76,17 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.ai.EndpointErrorReport
 import com.example.ai.LocalLlmStatus
 import com.example.ai.LocalModelPreset
+import com.example.ai.ProbeStatus
+import com.example.ai.ProviderProbeResult
 import com.example.data.prefs.AiProvider
 import com.example.data.prefs.ApiKeyEntry
 import com.example.data.prefs.ApiKeyVault
+import com.example.data.prefs.AuthStyle
 import com.example.data.prefs.JarvisSettings
+import com.example.data.prefs.KeyTier
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.ArcCyan
 import com.example.ui.theme.CoralError
@@ -85,6 +98,7 @@ import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.VoidObsidian
 import java.io.File
+import java.util.Locale
 
 @Composable
 fun ApiCornerScreen(
@@ -93,17 +107,47 @@ fun ApiCornerScreen(
     settings: JarvisSettings,
     apiKeyStatus: Pair<Boolean, String>?,
     isVerifyingKey: Boolean,
+    probeProgress: List<ProviderProbeResult>,
+    showUnknownPrefixNotice: Boolean,
+    manualSetupReport: EndpointErrorReport?,
     localLlmStatus: LocalLlmStatus,
     localModelPresets: List<LocalModelPreset>,
     installedLocalModels: List<File>,
     localLlmMessage: Pair<Boolean, String>?,
-    onSaveAndTestKey: (existingId: String?, label: String, provider: AiProvider, key: String, baseUrl: String, preferredModel: String) -> Unit,
+    onSubmitKeyForDetection: (
+        existingId: String?,
+        label: String,
+        provider: AiProvider,
+        key: String,
+        baseUrl: String,
+        authStyle: AuthStyle?,
+        tier: KeyTier?,
+        preferredModel: String
+    ) -> Unit,
+    onConfirmUnknownPrefixProbe: () -> Unit,
+    onDismissUnknownPrefixNotice: () -> Unit,
+    onTestManualEndpoint: (
+        existingId: String?,
+        label: String,
+        key: String,
+        baseUrl: String,
+        authStyle: AuthStyle,
+        tier: KeyTier,
+        optionalModel: String
+    ) -> Unit,
     onTestSavedKey: (ApiKeyEntry) -> Unit,
     onRefreshModelsForKey: (ApiKeyEntry) -> Unit,
     onSelectActiveKey: (String) -> Unit,
     onSelectModelForKey: (id: String, modelId: String) -> Unit,
     onToggleKeyEnabled: (id: String, enabled: Boolean) -> Unit,
+    onUpdateKeyTier: (id: String, tier: KeyTier) -> Unit,
+    onMoveKeyPriority: (id: String, delta: Int) -> Unit,
+    onClearKeyStatusFlags: (id: String) -> Unit,
     onDeleteKey: (id: String) -> Unit,
+    onAllowPaidApisChange: (Boolean) -> Unit,
+    onDailyCallCapChange: (Int) -> Unit,
+    onDailyPaidCallCapChange: (Int) -> Unit,
+    onDailyPaidSpendLimitChange: (Float) -> Unit,
     onDownloadPreset: (LocalModelPreset) -> Unit,
     onPickLocalModelFile: () -> Unit,
     onSelectLocalModelFile: (File) -> Unit,
@@ -116,15 +160,63 @@ fun ApiCornerScreen(
     var labelDraft by rememberSaveable { mutableStateOf("") }
     var selectedProvider by rememberSaveable { mutableStateOf(AiProvider.AUTO) }
     var customBaseUrlDraft by rememberSaveable { mutableStateOf("") }
+    var manualAuthStyle by rememberSaveable { mutableStateOf(AuthStyle.BEARER) }
+    var manualTierOverride by rememberSaveable { mutableStateOf<KeyTier?>(null) }
     var preferredModelDraft by rememberSaveable { mutableStateOf("") }
     var showAdvancedOptions by rememberSaveable { mutableStateOf(false) }
+    var showManualForm by rememberSaveable { mutableStateOf(false) }
     var showRawKeyInput by rememberSaveable { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
 
-    val detectedPreview = if (keyDraft.isNotBlank()) {
-        ApiKeyVault.detectProviderFromKey(keyDraft, selectedProvider, customBaseUrlDraft)
-    } else {
-        null
+    LaunchedEffect(manualSetupReport) {
+        if (manualSetupReport != null) {
+            showManualForm = true
+            if (customBaseUrlDraft.isBlank()) {
+                customBaseUrlDraft = manualSetupReport.endpointUrl.removeSuffix("/models")
+            }
+            manualAuthStyle = if (manualSetupReport.authStyle == AuthStyle.X_GOOG_API_KEY) {
+                AuthStyle.X_GOOG_API_KEY
+            } else {
+                AuthStyle.BEARER
+            }
+        }
+    }
+
+    val prefixMatch = if (keyDraft.isNotBlank()) ApiKeyVault.matchPrefixPreset(keyDraft) else null
+    val today = ApiKeyEntry.currentDayStamp()
+    val totalCallsToday = apiKeys.sumOf { it.usageForToday(today) }
+    val paidCallsToday = apiKeys.filter { it.tier == KeyTier.PAID }.sumOf { it.usageForToday(today) }
+
+    // Part 1 Rule 2b: One-time notice listing only the preset FREE providers before probing
+    if (showUnknownPrefixNotice) {
+        AlertDialog(
+            onDismissRequest = onDismissUnknownPrefixNotice,
+            containerColor = PanelSurface,
+            title = { Text("Probe Free Providers?", color = MaterialTheme.colorScheme.onSurface) },
+            text = {
+                val names = AiProvider.freePresetProbeOrder().joinToString("\n• ", prefix = "• ") {
+                    "${it.label} (${it.defaultBaseUrl})"
+                }
+                Text(
+                    text = "This key does not match a known prefix. Jarvis will test GET /models one at a time against only these preset FREE providers (first HTTP 200 wins):\n\n$names\n\nThis notice is shown once.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextSecondary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = onConfirmUnknownPrefixProbe,
+                    colors = ButtonDefaults.buttonColors(containerColor = ArcCyan, contentColor = VoidObsidian)
+                ) {
+                    Text("Detect Provider")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissUnknownPrefixNotice) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            }
+        )
     }
 
     Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -137,17 +229,45 @@ fun ApiCornerScreen(
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Text(
-                text = "API Corner & Local LLM",
+                text = "API Corner & Cost Guard",
                 style = MaterialTheme.typography.headlineMedium,
                 color = MaterialTheme.colorScheme.onBackground
             )
             Text(
-                text = "Paste any API key — provider & live working models load automatically. Keys stay encrypted on device & auto-fallback on errors.",
+                text = "Paste any key — known prefixes test only their provider; unknown prefixes probe FREE presets first. Keys stay AES-256 encrypted on device.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = TextSecondary
             )
 
-            // Add / Edit Encrypted Key Card
+            // Supported Built-in Presets strip
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                AiProvider.entries.filter { it != AiProvider.AUTO }.forEach { preset ->
+                    val tierColor = when (preset.defaultTier) {
+                        KeyTier.FREE -> EmeraldActive
+                        KeyTier.PAID -> AmberWarning
+                        KeyTier.UNKNOWN -> TextSecondary
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = PanelSurface,
+                        border = BorderStroke(1.dp, GlassBorder)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(preset.label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurface)
+                            Text(preset.defaultTier.label, style = MaterialTheme.typography.labelSmall, color = tierColor)
+                        }
+                    }
+                }
+            }
+
+            // Paste Key & Auto Provider Detection Card
             Card(
                 shape = RoundedCornerShape(20.dp),
                 colors = CardDefaults.cardColors(containerColor = PanelSurface),
@@ -159,7 +279,7 @@ fun ApiCornerScreen(
                         Icon(Icons.Rounded.Key, contentDescription = null, tint = ArcCyan, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = if (editingId == null) "ADD API KEY (PASTE KEY ONLY)" else "EDIT SAVED API KEY",
+                            text = if (editingId == null) "ADD API KEY (AUTO PROVIDER DETECTION)" else "EDIT SAVED API KEY",
                             style = MaterialTheme.typography.labelMedium,
                             color = ArcCyan
                         )
@@ -168,7 +288,7 @@ fun ApiCornerScreen(
                     OutlinedTextField(
                         value = keyDraft,
                         onValueChange = { keyDraft = it },
-                        label = { Text("Paste API Key (AIza..., sk-ant..., sk-or..., sk-..., gsk_...)") },
+                        label = { Text("Paste key (AIza, AQ., sk-or-, gsk_, csk-, nvapi-, hf_, ghp_, sk-ant-, sk-)") },
                         singleLine = true,
                         visualTransformation = if (showRawKeyInput) VisualTransformation.None else PasswordVisualTransformation(),
                         trailingIcon = {
@@ -190,97 +310,117 @@ fun ApiCornerScreen(
                         modifier = Modifier.fillMaxWidth().testTag("api_corner_key_input")
                     )
 
-                    if (detectedPreview != null) {
-                        Text(
-                            text = "Detected provider: ${detectedPreview.label}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = EmeraldActive
-                        )
+                    if (keyDraft.isNotBlank()) {
+                        val hintText = when {
+                            prefixMatch != null ->
+                                "Prefix matched: ${prefixMatch.label} (${prefixMatch.defaultTier.label}) — only ${prefixMatch.label} will be tested."
+                            selectedProvider != AiProvider.AUTO ->
+                                "Override selected: ${selectedProvider.label}"
+                            else ->
+                                "Unknown key prefix — will probe FREE presets via GET /models (never defaults to OpenAI)."
+                        }
+                        val hintColor = if (prefixMatch?.defaultTier == KeyTier.PAID) AmberWarning else EmeraldActive
+                        Text(hintText, style = MaterialTheme.typography.labelMedium, color = hintColor)
                     }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         OutlinedButton(
                             onClick = { showAdvancedOptions = !showAdvancedOptions },
-                            modifier = Modifier.height(40.dp)
+                            modifier = Modifier.weight(1f).height(42.dp)
                         ) {
-                            Text(if (showAdvancedOptions) "Hide Override & Custom URL" else "Manual Override / Custom URL")
+                            Text(if (showAdvancedOptions) "Hide Override" else "Preset / Tier Override", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                        if (editingId != null) {
-                            OutlinedButton(
-                                onClick = {
-                                    editingId = null
-                                    keyDraft = ""
-                                    labelDraft = ""
-                                    customBaseUrlDraft = ""
-                                    preferredModelDraft = ""
-                                    selectedProvider = AiProvider.AUTO
-                                },
-                                modifier = Modifier.height(40.dp)
-                            ) {
-                                Text("Cancel Edit")
-                            }
+                        OutlinedButton(
+                            onClick = { showManualForm = !showManualForm },
+                            modifier = Modifier.weight(1f).height(42.dp).testTag("toggle_manual_setup_button")
+                        ) {
+                            Text(if (showManualForm) "Hide Manual Setup" else "Manual Setup", maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
 
-                    if (showAdvancedOptions) {
-                        OutlinedTextField(
-                            value = labelDraft,
-                            onValueChange = { labelDraft = it },
-                            label = { Text("Optional Key Nickname (e.g. Work Gemini)") },
-                            singleLine = true,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    if (editingId != null) {
+                        OutlinedButton(
+                            onClick = {
+                                editingId = null
+                                keyDraft = ""
+                                labelDraft = ""
+                                customBaseUrlDraft = ""
+                                preferredModelDraft = ""
+                                selectedProvider = AiProvider.AUTO
+                                manualTierOverride = null
+                            },
+                            modifier = Modifier.fillMaxWidth().height(40.dp)
                         ) {
-                            AiProvider.entries.forEach { p ->
-                                FilterChip(
-                                    selected = selectedProvider == p,
-                                    onClick = { selectedProvider = p },
-                                    label = { Text(p.label) },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = ArcCyan,
-                                        selectedLabelColor = VoidObsidian,
-                                        containerColor = PanelElevated,
-                                        labelColor = TextSecondary
-                                    )
-                                )
-                            }
+                            Text("Cancel Editing")
                         }
-                        if (selectedProvider == AiProvider.CUSTOM || customBaseUrlDraft.isNotBlank()) {
+                    }
+
+                    AnimatedVisibility(visible = showAdvancedOptions) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedTextField(
-                                value = customBaseUrlDraft,
-                                onValueChange = { customBaseUrlDraft = it },
-                                label = { Text("Custom Endpoint Base URL") },
-                                placeholder = { Text("https://api.openai.com/v1") },
+                                value = labelDraft,
+                                onValueChange = { labelDraft = it },
+                                label = { Text("Optional Key Label (e.g. Groq Free #1)") },
                                 singleLine = true,
                                 shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier.fillMaxWidth().testTag("custom_endpoint_url_input")
+                                modifier = Modifier.fillMaxWidth()
                             )
+                            Text("Provider Preset Override:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                AiProvider.entries.forEach { p ->
+                                    FilterChip(
+                                        selected = selectedProvider == p,
+                                        onClick = { selectedProvider = p },
+                                        label = { Text(p.label) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = ArcCyan,
+                                            selectedLabelColor = VoidObsidian,
+                                            containerColor = PanelElevated,
+                                            labelColor = TextSecondary
+                                        )
+                                    )
+                                }
+                            }
+                            Text("Tier Override:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                KeyTier.entries.forEach { tier ->
+                                    FilterChip(
+                                        selected = manualTierOverride == tier,
+                                        onClick = {
+                                            manualTierOverride = if (manualTierOverride == tier) null else tier
+                                        },
+                                        label = { Text(tier.label) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = if (tier == KeyTier.PAID) AmberWarning else EmeraldActive,
+                                            selectedLabelColor = VoidObsidian,
+                                            containerColor = PanelElevated,
+                                            labelColor = TextSecondary
+                                        )
+                                    )
+                                }
+                            }
                         }
                     }
 
                     Button(
                         onClick = {
-                            onSaveAndTestKey(
+                            onSubmitKeyForDetection(
                                 editingId,
                                 labelDraft,
                                 selectedProvider,
                                 keyDraft,
-                                customBaseUrlDraft,
+                                if (selectedProvider == AiProvider.CUSTOM) customBaseUrlDraft else "",
+                                null,
+                                manualTierOverride,
                                 preferredModelDraft
                             )
-                            editingId = null
-                            keyDraft = ""
-                            labelDraft = ""
-                            customBaseUrlDraft = ""
-                            preferredModelDraft = ""
                         },
                         enabled = !isVerifyingKey && keyDraft.isNotBlank(),
                         colors = ButtonDefaults.buttonColors(containerColor = ArcCyan, contentColor = VoidObsidian),
@@ -289,10 +429,114 @@ fun ApiCornerScreen(
                         if (isVerifyingKey) {
                             CircularProgressIndicator(modifier = Modifier.size(18.dp), color = VoidObsidian, strokeWidth = 2.dp)
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Thinking & fetching models (up to 120s)...")
+                            Text("Detecting provider & models...")
                         } else {
-                            Text(if (editingId == null) "Save Key & Fetch Working Models" else "Update Key & Re-Fetch Models")
+                            Text(if (editingId == null) "Detect Provider & Save Key" else "Update & Re-Verify Key")
                         }
+                    }
+
+                    // Part 1 Rule 2b: Live "Detecting provider..." progress list per preset
+                    if (probeProgress.isNotEmpty()) {
+                        Card(
+                            shape = RoundedCornerShape(14.dp),
+                            colors = CardDefaults.cardColors(containerColor = PanelElevated),
+                            border = BorderStroke(1.dp, GlassBorder),
+                            modifier = Modifier.fillMaxWidth().testTag("probe_progress_card")
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = if (isVerifyingKey) "DETECTING PROVIDER..." else "PROVIDER PROBE RESULTS",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = ArcCyan
+                                )
+                                probeProgress.forEach { item ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.weight(1f),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            when (item.status) {
+                                                ProbeStatus.PROBING -> CircularProgressIndicator(
+                                                    modifier = Modifier.size(14.dp),
+                                                    color = ArcCyan,
+                                                    strokeWidth = 2.dp
+                                                )
+                                                ProbeStatus.SUCCESS -> Icon(
+                                                    Icons.Rounded.CheckCircle,
+                                                    contentDescription = null,
+                                                    tint = EmeraldActive,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                                ProbeStatus.FAILED -> Icon(
+                                                    Icons.Rounded.ErrorOutline,
+                                                    contentDescription = null,
+                                                    tint = CoralError,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                                ProbeStatus.PENDING -> Icon(
+                                                    Icons.Rounded.Key,
+                                                    contentDescription = null,
+                                                    tint = TextMuted,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                            }
+                                            Text(
+                                                text = item.provider.label,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                        }
+                                        Text(
+                                            text = item.detail.ifBlank { item.status.name.lowercase() },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = when (item.status) {
+                                                ProbeStatus.SUCCESS -> EmeraldActive
+                                                ProbeStatus.FAILED -> CoralError
+                                                ProbeStatus.PROBING -> ArcCyan
+                                                ProbeStatus.PENDING -> TextMuted
+                                            },
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Part 1 Rule 3: Manual Setup Form + exact endpoint, HTTP status, masked error body + Copy + docs hint
+                    AnimatedVisibility(visible = showManualForm || manualSetupReport != null) {
+                        ManualSetupFormCard(
+                            keyDraft = keyDraft,
+                            labelDraft = labelDraft,
+                            baseUrlDraft = customBaseUrlDraft,
+                            onBaseUrlChange = { customBaseUrlDraft = it },
+                            optionalModelDraft = preferredModelDraft,
+                            onOptionalModelChange = { preferredModelDraft = it },
+                            authStyle = manualAuthStyle,
+                            onAuthStyleChange = { manualAuthStyle = it },
+                            tier = manualTierOverride ?: KeyTier.UNKNOWN,
+                            onTierChange = { manualTierOverride = it },
+                            isVerifying = isVerifyingKey,
+                            report = manualSetupReport,
+                            onTestManual = {
+                                onTestManualEndpoint(
+                                    editingId,
+                                    labelDraft,
+                                    keyDraft,
+                                    customBaseUrlDraft,
+                                    manualAuthStyle,
+                                    manualTierOverride ?: KeyTier.UNKNOWN,
+                                    preferredModelDraft
+                                )
+                            },
+                            onCopyReport = { txt -> clipboard.setText(AnnotatedString(txt)) }
+                        )
                     }
 
                     if (apiKeyStatus != null) {
@@ -321,7 +565,122 @@ fun ApiCornerScreen(
                 }
             }
 
-            // Saved Multi-Key Vault
+            // Part 2: Free-First Routing & Cost Guard Card
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = PanelSurface),
+                border = BorderStroke(1.dp, GlassBorder),
+                modifier = Modifier.fillMaxWidth().testTag("cost_guard_card")
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Shield, contentDescription = null, tint = ArcCyan, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("FREE-FIRST ROUTING & COST GUARD", style = MaterialTheme.typography.labelMedium, color = ArcCyan)
+                    }
+
+                    Text(
+                        text = "Order: On-device Rules/Local Model → FREE keys (by priority) → UNKNOWN → PAID keys last.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Allow paid APIs", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+                            Text(
+                                text = "Default OFF. When ON, PAID keys (e.g. OpenAI, Anthropic) can run if free keys fail or cool down.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary
+                            )
+                        }
+                        Switch(
+                            checked = settings.allowPaidApis,
+                            onCheckedChange = onAllowPaidApisChange,
+                            colors = SwitchDefaults.colors(checkedThumbColor = VoidObsidian, checkedTrackColor = AmberWarning),
+                            modifier = Modifier.testTag("allow_paid_apis_switch")
+                        )
+                    }
+
+                    if (settings.allowPaidApis || apiKeys.any { it.tier == KeyTier.PAID }) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = AmberWarning.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Warning: This key may be billed by your provider. Today's usage: $totalCallsToday/${settings.dailyCallCap} total calls ($paidCallsToday/${settings.dailyPaidCallCap} paid).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AmberWarning,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = "Today's usage: $totalCallsToday / ${settings.dailyCallCap} daily cap",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = EmeraldActive
+                        )
+                    }
+
+                    Text("Daily total call cap:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(50, 150, 300, 500).forEach { cap ->
+                            FilterChip(
+                                selected = settings.dailyCallCap == cap,
+                                onClick = { onDailyCallCapChange(cap) },
+                                label = { Text("$cap") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = ArcCyan,
+                                    selectedLabelColor = VoidObsidian,
+                                    containerColor = PanelElevated,
+                                    labelColor = TextSecondary
+                                )
+                            )
+                        }
+                    }
+
+                    Text("Daily PAID cap & spend limit:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf(10, 25, 50).forEach { cap ->
+                            FilterChip(
+                                selected = settings.dailyPaidCallCap == cap,
+                                onClick = { onDailyPaidCallCapChange(cap) },
+                                label = { Text("$cap paid calls") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AmberWarning,
+                                    selectedLabelColor = VoidObsidian,
+                                    containerColor = PanelElevated,
+                                    labelColor = TextSecondary
+                                )
+                            )
+                        }
+                        listOf(0.5f, 1.0f, 5.0f).forEach { limit ->
+                            FilterChip(
+                                selected = kotlin.math.abs(settings.dailyPaidSpendLimitUsd - limit) < 0.05f,
+                                onClick = { onDailyPaidSpendLimitChange(limit) },
+                                label = { Text(String.format(Locale.US, "$%.2f/day", limit)) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AmberWarning,
+                                    selectedLabelColor = VoidObsidian,
+                                    containerColor = PanelElevated,
+                                    labelColor = TextSecondary
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Saved Multi-Key Vault (each entry has own priority, tier, usage, capability flags)
             if (apiKeys.isNotEmpty()) {
                 Text(
                     text = "ENCRYPTED KEY VAULT (${apiKeys.size})",
@@ -335,6 +694,9 @@ fun ApiCornerScreen(
                         isBusy = isVerifyingKey,
                         onSelectActive = { onSelectActiveKey(entry.id) },
                         onToggleEnabled = { onToggleKeyEnabled(entry.id, it) },
+                        onUpdateTier = { onUpdateKeyTier(entry.id, it) },
+                        onMovePriority = { delta -> onMoveKeyPriority(entry.id, delta) },
+                        onClearFlags = { onClearKeyStatusFlags(entry.id) },
                         onSelectModel = { onSelectModelForKey(entry.id, it) },
                         onRefreshModels = { onRefreshModelsForKey(entry) },
                         onTestKey = { onTestSavedKey(entry) },
@@ -344,8 +706,10 @@ fun ApiCornerScreen(
                             labelDraft = entry.label
                             selectedProvider = entry.provider
                             customBaseUrlDraft = entry.customBaseUrl
+                            manualAuthStyle = entry.authStyle
+                            manualTierOverride = entry.tier
                             preferredModelDraft = entry.selectedModel
-                            showAdvancedOptions = entry.provider == AiProvider.CUSTOM || entry.customBaseUrl.isNotBlank()
+                            showAdvancedOptions = true
                         },
                         onDelete = { onDeleteKey(entry.id) },
                         onCopyError = { err -> clipboard.setText(AnnotatedString(err)) }
@@ -368,7 +732,7 @@ fun ApiCornerScreen(
                     }
 
                     Text(
-                        text = "Runs int4 .litertlm models offline on your phone. Lazy-loads on demand and auto-unloads after 60s idle. Note: small local models are less accurate than cloud APIs on hard multi-step screen tasks.",
+                        text = "Runs int4 .litertlm models offline on your phone. Lazy-loads on demand and auto-unloads after 60s idle. Automatic fallback when all free API keys hit cooldown.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextSecondary
                     )
@@ -379,9 +743,10 @@ fun ApiCornerScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "Fallback to local LLM if cloud fails",
+                            text = "Fallback to local LLM if cloud fails/cooldown",
                             style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f)
                         )
                         Switch(
                             checked = settings.useLocalLlmFallback,
@@ -492,6 +857,115 @@ fun ApiCornerScreen(
     }
 }
 
+@Composable
+private fun ManualSetupFormCard(
+    keyDraft: String,
+    labelDraft: String,
+    baseUrlDraft: String,
+    onBaseUrlChange: (String) -> Unit,
+    optionalModelDraft: String,
+    onOptionalModelChange: (String) -> Unit,
+    authStyle: AuthStyle,
+    onAuthStyleChange: (AuthStyle) -> Unit,
+    tier: KeyTier,
+    onTierChange: (KeyTier) -> Unit,
+    isVerifying: Boolean,
+    report: EndpointErrorReport?,
+    onTestManual: () -> Unit,
+    onCopyReport: (String) -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = PanelElevated),
+        border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.5f)),
+        modifier = Modifier.fillMaxWidth().testTag("manual_setup_form")
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("MANUAL ENDPOINT SETUP", style = MaterialTheme.typography.labelMedium, color = AmberWarning)
+            Text(
+                text = "Check the base URL in your provider's docs (for example, https://api.groq.com/openai/v1).",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary
+            )
+
+            if (report != null) {
+                val reportSummary = buildString {
+                    appendLine("Endpoint: ${report.endpointUrl}")
+                    appendLine("HTTP Status: ${report.httpStatus ?: "No HTTP status (network/TLS)"}")
+                    appendLine("Auth Header: ${report.authStyle.label}")
+                    append("Error: ${report.maskedErrorBody}")
+                }
+                ApiErrorBox(
+                    message = reportSummary,
+                    onCopy = { onCopyReport(reportSummary) }
+                )
+            }
+
+            OutlinedTextField(
+                value = baseUrlDraft,
+                onValueChange = onBaseUrlChange,
+                label = { Text("Base URL") },
+                placeholder = { Text("https://api.example.com/v1") },
+                singleLine = true,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().testTag("manual_base_url_input")
+            )
+
+            OutlinedTextField(
+                value = optionalModelDraft,
+                onValueChange = onOptionalModelChange,
+                label = { Text("Optional Model Name (leave blank to pick from /models)") },
+                singleLine = true,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Text("Auth Style:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(AuthStyle.BEARER, AuthStyle.X_GOOG_API_KEY).forEach { style ->
+                    FilterChip(
+                        selected = authStyle == style,
+                        onClick = { onAuthStyleChange(style) },
+                        label = { Text(style.label) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = ArcCyan,
+                            selectedLabelColor = VoidObsidian,
+                            containerColor = PanelSurface,
+                            labelColor = TextSecondary
+                        )
+                    )
+                }
+            }
+
+            Text("Key Tier:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                KeyTier.entries.forEach { t ->
+                    FilterChip(
+                        selected = tier == t,
+                        onClick = { onTierChange(t) },
+                        label = { Text(t.label) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = if (t == KeyTier.PAID) AmberWarning else EmeraldActive,
+                            selectedLabelColor = VoidObsidian,
+                            containerColor = PanelSurface,
+                            labelColor = TextSecondary
+                        )
+                    )
+                }
+            }
+
+            Button(
+                onClick = onTestManual,
+                enabled = !isVerifying && keyDraft.isNotBlank() && baseUrlDraft.isNotBlank(),
+                colors = ButtonDefaults.buttonColors(containerColor = AmberWarning, contentColor = VoidObsidian),
+                modifier = Modifier.fillMaxWidth().height(46.dp).testTag("manual_test_button")
+            ) {
+                Text("Test & Save Manual Endpoint")
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SavedKeyCard(
@@ -500,6 +974,9 @@ private fun SavedKeyCard(
     isBusy: Boolean,
     onSelectActive: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
+    onUpdateTier: (KeyTier) -> Unit,
+    onMovePriority: (Int) -> Unit,
+    onClearFlags: () -> Unit,
     onSelectModel: (String) -> Unit,
     onRefreshModels: () -> Unit,
     onTestKey: () -> Unit,
@@ -508,6 +985,10 @@ private fun SavedKeyCard(
     onCopyError: (String) -> Unit
 ) {
     var modelMenuOpen by rememberSaveable(entry.id) { mutableStateOf(false) }
+    val activeModel = entry.selectedModel.ifBlank { entry.availableModels.firstOrNull().orEmpty() }
+    val caps = entry.modelCapabilities[activeModel]
+    val isCooling = entry.isCoolingDown()
+    val cooldownSec = ((entry.cooldownUntilMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(1L)
 
     Card(
         shape = RoundedCornerShape(16.dp),
@@ -522,8 +1003,25 @@ private fun SavedKeyCard(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(entry.label, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Surface(shape = RoundedCornerShape(6.dp), color = PanelElevated) {
+                            Text(
+                                text = "#${entry.priority}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ArcCyan,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                        Text(
+                            text = entry.label,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                         Surface(shape = RoundedCornerShape(6.dp), color = PanelElevated) {
                             Text(
                                 text = entry.provider.label,
@@ -534,16 +1032,18 @@ private fun SavedKeyCard(
                         }
                     }
                     Text(
-                        text = entry.maskedKey(),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = TextMuted
+                        text = "${entry.maskedKey()} • Today: ${entry.usageForToday()} calls • ${entry.resolvedBaseUrl()}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
                 FilterChip(
                     selected = isActive,
                     onClick = onSelectActive,
-                    label = { Text(if (isActive) "Primary" else "Use Key") },
+                    label = { Text(if (isActive) "Primary" else "Use") },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = ArcCyan,
                         selectedLabelColor = VoidObsidian,
@@ -553,13 +1053,89 @@ private fun SavedKeyCard(
                 )
             }
 
+            // Tier selector + Capability Badges
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                KeyTier.entries.forEach { t ->
+                    FilterChip(
+                        selected = entry.tier == t,
+                        onClick = { onUpdateTier(t) },
+                        label = { Text(t.label) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = when (t) {
+                                KeyTier.FREE -> EmeraldActive
+                                KeyTier.PAID -> AmberWarning
+                                KeyTier.UNKNOWN -> ArcCyan
+                            },
+                            selectedLabelColor = VoidObsidian,
+                            containerColor = PanelElevated,
+                            labelColor = TextSecondary
+                        )
+                    )
+                }
+                if (caps != null) {
+                    Surface(shape = RoundedCornerShape(8.dp), color = PanelElevated) {
+                        Text(
+                            text = if (caps.supportsVision) "Vision ✓" else "Vision ✗ (OCR)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (caps.supportsVision) EmeraldActive else TextSecondary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                        )
+                    }
+                    Surface(shape = RoundedCornerShape(8.dp), color = PanelElevated) {
+                        Text(
+                            text = if (caps.supportsJsonMode) "JSON ✓" else "JSON Prompt",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (caps.supportsJsonMode) EmeraldActive else TextSecondary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+            }
+
+            if (entry.tier == KeyTier.PAID) {
+                Text(
+                    text = "This key may be billed by ${entry.provider.label}. Used only when \"Allow paid APIs\" is ON.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AmberWarning
+                )
+            }
+
+            if (entry.needsBilling || isCooling) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = AmberWarning.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = if (entry.needsBilling) "Skipped: Needs billing / quota" else "Cooling down (${cooldownSec}s left)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = AmberWarning,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onClearFlags) {
+                            Text("Reset", color = ArcCyan)
+                        }
+                    }
+                }
+            }
+
             // Dynamic Working-Models Dropdown populated from provider API
             ExposedDropdownMenuBox(
                 expanded = modelMenuOpen,
                 onExpandedChange = { modelMenuOpen = !modelMenuOpen }
             ) {
                 OutlinedTextField(
-                    value = entry.selectedModel.ifBlank { entry.availableModels.firstOrNull() ?: "Tap Refresh to load models" },
+                    value = activeModel.ifBlank { "Tap Refresh to load models" },
                     onValueChange = {},
                     readOnly = true,
                     label = { Text("Working Model (${entry.availableModels.size} listed)") },
@@ -585,10 +1161,15 @@ private fun SavedKeyCard(
                         )
                     } else {
                         entry.availableModels.forEach { modelId ->
+                            val mc = entry.modelCapabilities[modelId]
+                            val capBadge = buildString {
+                                if (mc?.supportsVision == true) append(" [Vision]")
+                                if (mc?.supportsJsonMode == true) append(" [JSON]")
+                            }
                             DropdownMenuItem(
                                 text = {
                                     Text(
-                                        text = modelId,
+                                        text = "$modelId$capBadge",
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -608,26 +1189,31 @@ private fun SavedKeyCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                     Switch(
                         checked = entry.enabled,
                         onCheckedChange = onToggleEnabled,
                         colors = SwitchDefaults.colors(checkedThumbColor = VoidObsidian, checkedTrackColor = EmeraldActive)
                     )
-                    Text("Fallback", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
+                    IconButton(onClick = { onMovePriority(-1) }, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Rounded.ArrowUpward, contentDescription = "Higher priority", tint = TextSecondary, modifier = Modifier.size(16.dp))
+                    }
+                    IconButton(onClick = { onMovePriority(1) }, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Rounded.ArrowDownward, contentDescription = "Lower priority", tint = TextSecondary, modifier = Modifier.size(16.dp))
+                    }
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    IconButton(onClick = onRefreshModels, enabled = !isBusy, modifier = Modifier.size(44.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    IconButton(onClick = onRefreshModels, enabled = !isBusy, modifier = Modifier.size(40.dp)) {
                         Icon(Icons.Rounded.Refresh, contentDescription = "Refresh models", tint = ArcCyan)
                     }
-                    IconButton(onClick = onTestKey, enabled = !isBusy, modifier = Modifier.size(44.dp)) {
+                    IconButton(onClick = onTestKey, enabled = !isBusy, modifier = Modifier.size(40.dp)) {
                         Icon(Icons.Rounded.AutoAwesome, contentDescription = "Test key", tint = EmeraldActive)
                     }
-                    IconButton(onClick = onEdit, modifier = Modifier.size(44.dp)) {
+                    IconButton(onClick = onEdit, modifier = Modifier.size(40.dp)) {
                         Icon(Icons.Rounded.Edit, contentDescription = "Edit key", tint = TextSecondary)
                     }
-                    IconButton(onClick = onDelete, modifier = Modifier.size(44.dp)) {
+                    IconButton(onClick = onDelete, modifier = Modifier.size(40.dp)) {
                         Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete key", tint = CoralError)
                     }
                 }

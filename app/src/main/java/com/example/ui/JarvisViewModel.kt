@@ -15,14 +15,20 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.JarvisApplication
 import com.example.accessibility.JarvisAccessibilityService
+import com.example.ai.EndpointErrorReport
+import com.example.ai.KeyDetectionOutcome
 import com.example.ai.LocalLlmStatus
 import com.example.ai.LocalModelPreset
+import com.example.ai.ProviderProbeResult
 import com.example.data.local.AppPackageEntity
 import com.example.data.local.CommandLogEntity
 import com.example.data.local.ContactAliasEntity
 import com.example.data.prefs.AiProvider
 import com.example.data.prefs.ApiKeyEntry
+import com.example.data.prefs.ApiKeyVault
+import com.example.data.prefs.AuthStyle
 import com.example.data.prefs.JarvisSettings
+import com.example.data.prefs.KeyTier
 import com.example.data.prefs.ListeningMode
 import com.example.service.JarvisForegroundService
 import com.example.state.JarvisLiveState
@@ -93,6 +99,25 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _isVerifyingKey = MutableStateFlow(false)
     val isVerifyingKey: StateFlow<Boolean> = _isVerifyingKey.asStateFlow()
+
+    private val _probeProgress = MutableStateFlow<List<ProviderProbeResult>>(emptyList())
+    val probeProgress: StateFlow<List<ProviderProbeResult>> = _probeProgress.asStateFlow()
+
+    private val _showUnknownPrefixNotice = MutableStateFlow(false)
+    val showUnknownPrefixNotice: StateFlow<Boolean> = _showUnknownPrefixNotice.asStateFlow()
+
+    private val _manualSetupReport = MutableStateFlow<EndpointErrorReport?>(null)
+    val manualSetupReport: StateFlow<EndpointErrorReport?> = _manualSetupReport.asStateFlow()
+
+    data class PendingUnknownKeyDraft(
+        val existingId: String?,
+        val label: String,
+        val apiKey: String,
+        val tierOverride: KeyTier?,
+        val preferredModel: String
+    )
+
+    private var pendingUnknownKeyDraft: PendingUnknownKeyDraft? = null
 
     private val _localLlmMessage = MutableStateFlow<Pair<Boolean, String>?>(null)
     val localLlmMessage: StateFlow<Pair<Boolean, String>?> = _localLlmMessage.asStateFlow()
@@ -241,13 +266,129 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun saveAndTestApiKey(
+    fun submitPastedKeyForDetection(
         existingId: String?,
         label: String,
-        provider: AiProvider,
+        providerOverride: AiProvider,
+        apiKey: String,
+        baseUrlOverride: String,
+        authStyleOverride: AuthStyle?,
+        tierOverride: KeyTier?,
+        preferredModel: String = ""
+    ) {
+        val trimmedKey = apiKey.trim()
+        val trimmedUrl = baseUrlOverride.trim()
+        if (trimmedKey.isEmpty()) {
+            _apiKeyStatus.value = false to "Paste an API key first."
+            return
+        }
+
+        _manualSetupReport.value = null
+        _probeProgress.value = emptyList()
+        _apiKeyStatus.value = null
+
+        val prefixMatch = ApiKeyVault.matchPrefixPreset(trimmedKey)
+
+        // Part 1 Rule 2b: Unknown prefix with no explicit override -> check one-time notice then probe FREE presets
+        if (providerOverride == AiProvider.AUTO && prefixMatch == null && trimmedUrl.isBlank()) {
+            if (!settings.value.unknownPrefixNoticeAccepted) {
+                pendingUnknownKeyDraft = PendingUnknownKeyDraft(
+                    existingId = existingId,
+                    label = label,
+                    apiKey = trimmedKey,
+                    tierOverride = tierOverride,
+                    preferredModel = preferredModel
+                )
+                _showUnknownPrefixNotice.value = true
+                return
+            }
+            runUnknownPrefixProbe(existingId, label, trimmedKey, tierOverride, preferredModel)
+            return
+        }
+
+        // Part 1 Rule 2a: Prefix matches a known preset OR explicit provider/custom URL selected -> test ONLY that provider
+        val targetProvider = if (providerOverride != AiProvider.AUTO) {
+            providerOverride
+        } else {
+            prefixMatch ?: AiProvider.CUSTOM
+        }
+        val effectiveBaseUrl = trimmedUrl.ifBlank { targetProvider.defaultBaseUrl }
+        val effectiveAuth = authStyleOverride ?: targetProvider.defaultAuthStyle
+        val effectiveTier = tierOverride ?: targetProvider.defaultTier
+
+        viewModelScope.launch {
+            _isVerifyingKey.value = true
+            val outcome = app.llmPlanner.testSinglePresetOrCustom(
+                provider = targetProvider,
+                apiKey = trimmedKey,
+                baseUrlOverride = effectiveBaseUrl,
+                authStyle = effectiveAuth,
+                preferredModel = preferredModel
+            )
+            _isVerifyingKey.value = false
+            handleDetectionOutcome(
+                outcome = outcome,
+                existingId = existingId,
+                label = label,
+                apiKey = trimmedKey,
+                tierOverride = effectiveTier
+            )
+        }
+    }
+
+    fun confirmUnknownPrefixProbe() {
+        val draft = pendingUnknownKeyDraft ?: return
+        pendingUnknownKeyDraft = null
+        _showUnknownPrefixNotice.value = false
+        viewModelScope.launch {
+            app.prefsRepo.setUnknownPrefixNoticeAccepted(true)
+            runUnknownPrefixProbe(
+                existingId = draft.existingId,
+                label = draft.label,
+                apiKey = draft.apiKey,
+                tierOverride = draft.tierOverride,
+                preferredModel = draft.preferredModel
+            )
+        }
+    }
+
+    fun dismissUnknownPrefixNotice() {
+        pendingUnknownKeyDraft = null
+        _showUnknownPrefixNotice.value = false
+    }
+
+    private fun runUnknownPrefixProbe(
+        existingId: String?,
+        label: String,
+        apiKey: String,
+        tierOverride: KeyTier?,
+        preferredModel: String
+    ) {
+        viewModelScope.launch {
+            _isVerifyingKey.value = true
+            val outcome = app.llmPlanner.probeUnknownKeyAcrossFreePresets(
+                apiKey = apiKey,
+                onProgress = { list -> _probeProgress.value = list }
+            )
+            _isVerifyingKey.value = false
+            handleDetectionOutcome(
+                outcome = outcome,
+                existingId = existingId,
+                label = label,
+                apiKey = apiKey,
+                tierOverride = tierOverride
+            )
+        }
+    }
+
+    fun testManualEndpoint(
+        existingId: String?,
+        label: String,
         apiKey: String,
         baseUrl: String,
-        preferredModel: String = ""
+        authStyle: AuthStyle,
+        tier: KeyTier,
+        optionalModel: String
     ) {
         val trimmedKey = apiKey.trim()
         val trimmedUrl = baseUrl.trim()
@@ -255,42 +396,78 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             _apiKeyStatus.value = false to "Paste an API key first."
             return
         }
+        if (trimmedUrl.isEmpty()) {
+            _apiKeyStatus.value = false to "Enter a Base URL (e.g. https://api.example.com/v1)."
+            return
+        }
+        _manualSetupReport.value = null
+        _apiKeyStatus.value = null
         viewModelScope.launch {
             _isVerifyingKey.value = true
-            _apiKeyStatus.value = null
-            val resolvedProvider = app.llmPlanner.resolveProvider(provider, trimmedKey, trimmedUrl)
-            val savedEntry = app.apiKeyVault.addOrUpdateKey(
-                ApiKeyEntry(
-                    id = existingId ?: java.util.UUID.randomUUID().toString(),
-                    label = label.trim().ifBlank { "${resolvedProvider.label} Key" },
-                    provider = resolvedProvider,
-                    apiKey = trimmedKey,
-                    selectedModel = preferredModel.trim(),
-                    customBaseUrl = trimmedUrl,
-                    enabled = true
-                ),
-                makeActive = true
-            )
-
-            val res = app.llmPlanner.testKeyAndFetchModels(
-                provider = resolvedProvider,
+            val outcome = app.llmPlanner.testSinglePresetOrCustom(
+                provider = AiProvider.CUSTOM,
                 apiKey = trimmedKey,
-                customBaseUrl = trimmedUrl,
-                preferredModel = preferredModel
+                baseUrlOverride = trimmedUrl,
+                authStyle = authStyle,
+                preferredModel = optionalModel
             )
             _isVerifyingKey.value = false
-            res.fold(
-                onSuccess = { (models, workingModel) ->
-                    app.apiKeyVault.updateModelsForKey(savedEntry.id, models, workingModel)
-                    app.prefsRepo.setAiConfig(resolvedProvider, trimmedKey, workingModel, trimmedUrl)
-                    _apiKeyStatus.value = true to "${resolvedProvider.label} verified (${models.size} models found). Active model: $workingModel"
-                },
-                onFailure = { err ->
-                    val realMsg = err.localizedMessage ?: err.message ?: err.javaClass.simpleName
-                    app.apiKeyVault.recordKeyError(savedEntry.id, realMsg)
-                    _apiKeyStatus.value = false to realMsg
-                }
+            handleDetectionOutcome(
+                outcome = outcome,
+                existingId = existingId,
+                label = label,
+                apiKey = trimmedKey,
+                tierOverride = tier
             )
+        }
+    }
+
+    private suspend fun handleDetectionOutcome(
+        outcome: KeyDetectionOutcome,
+        existingId: String?,
+        label: String,
+        apiKey: String,
+        tierOverride: KeyTier?
+    ) {
+        when (outcome) {
+            is KeyDetectionOutcome.Verified -> {
+                val res = outcome.fetchResult
+                val finalTier = tierOverride ?: res.provider.defaultTier
+                val entry = app.apiKeyVault.addOrUpdateKey(
+                    ApiKeyEntry(
+                        id = existingId ?: java.util.UUID.randomUUID().toString(),
+                        label = label.trim().ifBlank { "${res.provider.label} Key" },
+                        provider = res.provider,
+                        apiKey = apiKey,
+                        selectedModel = res.fastModel,
+                        customBaseUrl = res.baseUrl,
+                        authStyle = res.authStyle,
+                        tier = finalTier,
+                        availableModels = res.models,
+                        modelCapabilities = res.capabilities,
+                        enabled = true
+                    ),
+                    makeActive = true
+                )
+                app.apiKeyVault.updateModelsForKey(entry.id, res.models, res.fastModel, res.capabilities)
+                app.prefsRepo.setAiConfig(res.provider, apiKey, res.fastModel, res.baseUrl)
+                _probeProgress.value = outcome.probeResults
+                _manualSetupReport.value = null
+                val paidTag = if (finalTier == KeyTier.PAID) " (PAID tier — used only if Allow paid APIs is ON)" else ""
+                _apiKeyStatus.value = true to "${res.provider.label} verified (${res.models.size} models). Selected: ${res.fastModel}$paidTag"
+            }
+
+            is KeyDetectionOutcome.SingleProviderFailed -> {
+                _manualSetupReport.value = outcome.report
+                val codeTxt = outcome.report.httpStatus?.let { "HTTP $it" } ?: "Network/Error"
+                _apiKeyStatus.value = false to "${outcome.report.provider.label} ($codeTxt) at ${outcome.report.endpointUrl}: ${outcome.report.maskedErrorBody}"
+            }
+
+            is KeyDetectionOutcome.AllPresetsFailed -> {
+                _probeProgress.value = outcome.probeResults
+                _manualSetupReport.value = outcome.lastReport
+                _apiKeyStatus.value = false to "All free preset providers failed. Use Manual Setup below and check the base URL in your provider's docs."
+            }
         }
     }
 
@@ -298,20 +475,21 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             _isVerifyingKey.value = true
             _apiKeyStatus.value = null
-            val res = app.llmPlanner.fetchAvailableModels(
+            val res = app.llmPlanner.fetchAvailableModelsDetailed(
                 provider = entry.provider,
                 apiKey = entry.apiKey,
-                customBaseUrl = entry.customBaseUrl
+                customBaseUrl = entry.resolvedBaseUrl(),
+                authStyle = entry.authStyle,
+                preferredModel = entry.selectedModel
             )
             _isVerifyingKey.value = false
             res.fold(
-                onSuccess = { models ->
-                    val chosen = entry.selectedModel.takeIf { it in models } ?: models.first()
-                    app.apiKeyVault.updateModelsForKey(entry.id, models, chosen)
-                    _apiKeyStatus.value = true to "Loaded ${models.size} working models for ${entry.label}. Selected: $chosen"
+                onSuccess = { fetched ->
+                    app.apiKeyVault.updateModelsForKey(entry.id, fetched.models, fetched.fastModel, fetched.capabilities)
+                    _apiKeyStatus.value = true to "Loaded ${fetched.models.size} working models for ${entry.label}. Active: ${fetched.fastModel}"
                 },
                 onFailure = { err ->
-                    val realMsg = err.localizedMessage ?: err.message ?: "Failed to fetch models."
+                    val realMsg = ApiKeyVault.maskKeyInText(err.localizedMessage ?: "Failed to fetch models.", entry.apiKey)
                     app.apiKeyVault.recordKeyError(entry.id, realMsg)
                     _apiKeyStatus.value = false to realMsg
                 }
@@ -320,12 +498,14 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun testSavedKey(entry: ApiKeyEntry) {
-        saveAndTestApiKey(
+        submitPastedKeyForDetection(
             existingId = entry.id,
             label = entry.label,
-            provider = entry.provider,
+            providerOverride = entry.provider,
             apiKey = entry.apiKey,
-            baseUrl = entry.customBaseUrl,
+            baseUrlOverride = entry.resolvedBaseUrl(),
+            authStyleOverride = entry.authStyle,
+            tierOverride = entry.tier,
             preferredModel = entry.selectedModel
         )
     }
@@ -348,6 +528,19 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         app.apiKeyVault.toggleKeyEnabled(id, enabled)
     }
 
+    fun updateKeyTier(id: String, tier: KeyTier) {
+        app.apiKeyVault.updateKeyTier(id, tier)
+    }
+
+    fun moveKeyPriority(id: String, delta: Int) {
+        val current = apiKeys.value.firstOrNull { it.id == id } ?: return
+        app.apiKeyVault.updateKeyPriority(id, (current.priority + delta).coerceIn(1, 99))
+    }
+
+    fun clearKeyStatusFlags(id: String) {
+        app.apiKeyVault.clearStatusFlags(id)
+    }
+
     fun deleteApiKey(id: String) {
         app.apiKeyVault.deleteKey(id)
         if (app.apiKeyVault.keys.value.isEmpty()) {
@@ -358,6 +551,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun clearApiKeyStatus() {
         _apiKeyStatus.value = null
+        _manualSetupReport.value = null
     }
 
     fun downloadLocalModelPreset(preset: LocalModelPreset) {
@@ -484,6 +678,22 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun dismissOnboarding() {
         viewModelScope.launch { app.prefsRepo.setOnboardingDismissed(true) }
+    }
+
+    fun updateAllowPaidApis(allow: Boolean) {
+        viewModelScope.launch { app.prefsRepo.setAllowPaidApis(allow) }
+    }
+
+    fun updateDailyCallCap(cap: Int) {
+        viewModelScope.launch { app.prefsRepo.setDailyCallCap(cap) }
+    }
+
+    fun updateDailyPaidCallCap(cap: Int) {
+        viewModelScope.launch { app.prefsRepo.setDailyPaidCallCap(cap) }
+    }
+
+    fun updateDailyPaidSpendLimitUsd(limitUsd: Float) {
+        viewModelScope.launch { app.prefsRepo.setDailyPaidSpendLimitUsd(limitUsd) }
     }
 
     private fun isAccessibilityEnabled(context: Context): Boolean {

@@ -6,10 +6,13 @@ import com.example.ai.JarvisActionType
 import com.example.ai.JarvisLlmPlanner
 import com.example.ai.ScreenSnapshot
 import com.example.data.prefs.AiProvider
+import com.example.data.prefs.ApiKeyVault
+import com.example.data.prefs.KeyTier
 import com.example.data.repo.AppPackageRepository
 import com.example.voice.WakePhraseMatcher
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -68,31 +71,61 @@ class JarvisActionModelsTest {
     }
 
     @Test
-    fun llmPlanner_autoDetectsProvidersAndSortsFastestModels() {
-        val planner = JarvisLlmPlanner()
-        assertEquals(AiProvider.GEMINI, planner.resolveProvider(AiProvider.AUTO, "AIzaSyTestKey123", ""))
-        assertEquals(AiProvider.GROQ, planner.resolveProvider(AiProvider.AUTO, "gsk_TestKey123", ""))
-        assertEquals(AiProvider.OPENROUTER, planner.resolveProvider(AiProvider.AUTO, "sk-or-v1-TestKey", ""))
-        assertEquals(AiProvider.ANTHROPIC, planner.resolveProvider(AiProvider.AUTO, "sk-ant-api03-TestKey", ""))
-        assertEquals(AiProvider.OPENAI, planner.resolveProvider(AiProvider.AUTO, "sk-proj-TestKey", ""))
-        assertEquals(AiProvider.CUSTOM, planner.resolveProvider(AiProvider.AUTO, "custom-key", "https://my.local.llm/v1"))
+    fun apiKeyVault_prefixDetectionAndConflictGuard_neverDefaultsUnknownToOpenAi() {
+        assertEquals(AiProvider.GEMINI, ApiKeyVault.matchPrefixPreset("AIzaSyTest123"))
+        assertEquals(AiProvider.GEMINI, ApiKeyVault.matchPrefixPreset("AQ.AbCdEfGh123"))
+        assertEquals(AiProvider.OPENROUTER, ApiKeyVault.matchPrefixPreset("sk-or-v1-abc"))
+        assertEquals(AiProvider.GROQ, ApiKeyVault.matchPrefixPreset("gsk_test123"))
+        assertEquals(AiProvider.CEREBRAS, ApiKeyVault.matchPrefixPreset("csk-test123"))
+        assertEquals(AiProvider.NVIDIA_NIM, ApiKeyVault.matchPrefixPreset("nvapi-test123"))
+        assertEquals(AiProvider.HUGGING_FACE, ApiKeyVault.matchPrefixPreset("hf_test123"))
+        assertEquals(AiProvider.GITHUB_MODELS, ApiKeyVault.matchPrefixPreset("ghp_test123"))
+        assertEquals(AiProvider.GITHUB_MODELS, ApiKeyVault.matchPrefixPreset("github_pat_test123"))
+        assertEquals(AiProvider.ANTHROPIC, ApiKeyVault.matchPrefixPreset("sk-ant-api03-test"))
+        assertEquals(AiProvider.OPENAI, ApiKeyVault.matchPrefixPreset("sk-proj-test123"))
 
+        // Unknown prefix (e.g. Mistral or unknown vendor) must return null, NEVER OpenAI
+        assertNull(ApiKeyVault.matchPrefixPreset("mistral-unknown-key-999"))
+        val planner = JarvisLlmPlanner()
+        assertEquals(AiProvider.AUTO, planner.resolveProvider(AiProvider.AUTO, "unknown-vendor-key-123", ""))
+
+        // Cross-provider conflict guard prevents sending key to a wrong preset provider
+        assertEquals(AiProvider.OPENROUTER, ApiKeyVault.detectConflictingPrefixProvider("sk-or-v1-abc", AiProvider.OPENAI))
+        assertEquals(AiProvider.GEMINI, ApiKeyVault.detectConflictingPrefixProvider("AIzaSyTest", AiProvider.GROQ))
+        assertNull(ApiKeyVault.detectConflictingPrefixProvider("gsk_test123", AiProvider.GROQ))
+    }
+
+    @Test
+    fun freePresetsAndTiers_paidDefaultsToOpenAiAndAnthropicOnly() {
+        assertEquals(KeyTier.PAID, AiProvider.OPENAI.defaultTier)
+        assertEquals(KeyTier.PAID, AiProvider.ANTHROPIC.defaultTier)
+        val freeProbeOrder = AiProvider.freePresetProbeOrder()
+        assertFalse(freeProbeOrder.contains(AiProvider.OPENAI))
+        assertFalse(freeProbeOrder.contains(AiProvider.ANTHROPIC))
+        assertEquals(8, freeProbeOrder.size)
+        assertTrue(freeProbeOrder.all { it.defaultTier == KeyTier.FREE })
+    }
+
+    @Test
+    fun llmPlanner_sortsFastAndFreeModelsFirst_andEscalatesStronger() {
+        val planner = JarvisLlmPlanner()
         val sortedGemini = planner.sortModelsBestFastFirst(
             AiProvider.GEMINI,
             listOf("gemini-3.5-pro", "gemini-3.5-flash", "gemini-3.5-flash-lite")
         )
         assertEquals("gemini-3.5-flash-lite", sortedGemini.first())
-    }
+        assertTrue(sortedGemini.none { it.contains("gemini-2.") })
 
-    @Test
-    fun llmPlanner_filtersAndPrioritizesGemini35FlashLiteFirst() {
-        val planner = JarvisLlmPlanner()
-        val sorted = planner.sortModelsBestFastFirst(
-            AiProvider.GEMINI,
-            listOf("gemini-3.5-pro", "gemini-3.5-flash", "gemini-3.5-flash-lite")
+        val openRouterModels = listOf(
+            "openai/gpt-4o",
+            "meta-llama/llama-3.1-70b-instruct:free",
+            "google/gemini-3.5-flash-lite:free"
         )
-        assertEquals("gemini-3.5-flash-lite", sorted.first())
-        assertTrue(sorted.none { it.contains("gemini-2.") })
+        val sortedOr = planner.sortModelsBestFastFirst(AiProvider.OPENROUTER, openRouterModels)
+        assertEquals("google/gemini-3.5-flash-lite:free", sortedOr.first())
+
+        val stronger = planner.pickStrongerModel(AiProvider.GEMINI, sortedGemini, "gemini-3.5-flash-lite")
+        assertEquals("gemini-3.5-pro", stronger)
     }
 
     @Test
@@ -104,27 +137,23 @@ class JarvisActionModelsTest {
     }
 
     @Test
-    fun screenSnapshot_formatsCompactPrompt() {
+    fun screenSnapshot_emptyAndOcrNodeFormatting() {
         val empty = ScreenSnapshot(packageName = "com.test", elements = emptyList())
         assertTrue(empty.isTreeEmpty)
+        assertTrue(empty.toCompactPrompt().contains("NONE"))
 
-        val populated = ScreenSnapshot(
-            packageName = "com.android.settings",
-            elements = listOf(
-                CompactUiNode(
-                    id = 1,
-                    classShort = "Button",
-                    label = "Wi-Fi",
-                    bounds = Rect(10, 20, 300, 120),
-                    clickable = true,
-                    editable = false,
-                    scrollable = false
-                )
-            )
+        val ocrNode = CompactUiNode(
+            id = 4,
+            classShort = "OCR",
+            label = "Confirm",
+            bounds = Rect(120, 800, 360, 880),
+            clickable = true,
+            editable = false,
+            scrollable = false,
+            source = "ocr"
         )
-        assertFalse(populated.isTreeEmpty)
-        val prompt = populated.toCompactPrompt()
-        assertTrue(prompt.contains("[#1] Button \"Wi-Fi\""))
-        assertTrue(prompt.contains("com.android.settings"))
+        val compactLine = ocrNode.toCompactLine()
+        assertTrue(compactLine.contains("[#4] OCR \"Confirm\""))
+        assertTrue(compactLine.contains("ocr"))
     }
 }

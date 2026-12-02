@@ -1,6 +1,8 @@
 package com.example.ai
 
 import android.graphics.Rect
+import org.json.JSONArray
+import org.json.JSONObject
 
 enum class JarvisActionType(val wireName: String) {
     CLICK("click"),
@@ -84,7 +86,8 @@ data class CompactUiNode(
     val editable: Boolean,
     val scrollable: Boolean,
     val checked: Boolean? = null,
-    val viewId: String? = null
+    val viewId: String? = null,
+    val source: String = "a11y"
 ) {
     fun toCompactLine(): String {
         val flags = buildList {
@@ -92,6 +95,7 @@ data class CompactUiNode(
             if (editable) add("edit")
             if (scrollable) add("scroll")
             if (checked != null) add(if (checked) "checked" else "unchecked")
+            if (source == "ocr") add("ocr")
         }.joinToString(",")
         val safeLabel = label.replace("\n", " ").take(64)
         return "[#$id] $classShort \"$safeLabel\" (${bounds.left},${bounds.top},${bounds.right},${bounds.bottom}) [$flags]"
@@ -102,23 +106,40 @@ data class ScreenSnapshot(
     val packageName: String,
     val elements: List<CompactUiNode>,
     val capturedAtMillis: Long = System.currentTimeMillis(),
-    val blockedByAppAccess: Boolean = false
+    val blockedByAppAccess: Boolean = false,
+    val ocrFallbackUsed: Boolean = false
 ) {
     val isTreeEmpty: Boolean get() = elements.isEmpty()
 
     fun toCompactPrompt(): String {
         if (blockedByAppAccess) {
-            return "Active package: $packageName\nScreen data: BLOCKED BY APP ACCESS MANAGER (do not interact or read sensitive app)"
+            return "Active package: $packageName\nScreen data: BLOCKED BY APP ACCESS MANAGER (do not read or interact with this app)"
         }
         if (elements.isEmpty()) {
-            return "Active package: $packageName\nInteractive elements: NONE (node tree empty)"
+            return "Active package: $packageName\nElements: NONE (accessibility & OCR both empty)"
         }
-        return buildString {
-            appendLine("Active package: $packageName")
-            appendLine("Interactive elements (${elements.size}):")
+        val compactElements = JSONArray().apply {
             elements.forEach { node ->
-                appendLine(node.toCompactLine())
+                put(
+                    JSONObject().apply {
+                        put("id", "#${node.id}")
+                        put("type", node.classShort)
+                        put("text", node.label.replace("\n", " ").take(72))
+                        put("bounds", JSONArray(listOf(node.bounds.left, node.bounds.top, node.bounds.right, node.bounds.bottom)))
+                        if (node.clickable) put("click", true)
+                        if (node.editable) put("edit", true)
+                        if (node.scrollable) put("scroll", true)
+                        if (node.checked != null) put("checked", node.checked)
+                        if (node.source != "a11y") put("src", node.source)
+                    }
+                )
             }
         }
+        return JSONObject().apply {
+            put("pkg", packageName)
+            put("layer", if (ocrFallbackUsed) "a11y+mlkit_ocr" else "a11y_tree")
+            put("count", elements.size)
+            put("elements", compactElements)
+        }.toString()
     }
 }

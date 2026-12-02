@@ -11,11 +11,13 @@ import com.example.ai.JarvisPlannedAction
 import com.example.ai.LocalLlmEngine
 import com.example.ai.OfflineCommandEngine
 import com.example.ai.ScreenSnapshot
+import com.example.ai.SmartScreenAnalyser
 import com.example.ai.TaskStepEntry
 import com.example.data.local.CommandLogEntity
 import com.example.data.prefs.ApiKeyVault
 import com.example.data.prefs.JarvisPreferencesRepository
 import com.example.data.prefs.JarvisSettings
+import com.example.data.prefs.KeyTier
 import com.example.data.repo.AppPackageRepository
 import com.example.data.repo.CommandHistoryRepository
 import com.example.data.repo.ContactMatch
@@ -226,7 +228,8 @@ class CommandCoordinator(
                 lastError = null,
                 lastSentPromptJson = "",
                 lastRawJson = "",
-                lastFilteredNodeTree = ""
+                lastFilteredNodeTree = "",
+                screenAnalysisLayer = ""
             )
         }
 
@@ -237,6 +240,7 @@ class CommandCoordinator(
         var lastNodeTreeSnapshot = ""
         var finalReply = ""
         var usedScreenshot = false
+        var lastLayerLabel = ""
         var activePkg = "none"
         var failureMessage: String? = null
         var engineUsed = ""
@@ -249,17 +253,21 @@ class CommandCoordinator(
 
                 stateBus.setPhase(
                     EnginePhase.THINKING,
-                    if (step == 0) "Thinking..." else "Thinking (step ${step + 1}/$maxSteps)..."
+                    if (step == 0) "Observing screen & thinking..." else "Thinking (step ${step + 1}/$maxSteps)..."
                 )
 
                 val accessibility = JarvisAccessibilityService.instance
-                val snapshot = accessibility?.captureCompactScreen()
-                    ?: ScreenSnapshot(packageName = "accessibility_disabled", elements = emptyList())
+                val analysis = SmartScreenAnalyser.analyseScreen(accessibility)
+                val snapshot = analysis.snapshot
                 activePkg = snapshot.packageName
                 lastNodeTreeSnapshot = snapshot.toCompactPrompt()
+                lastLayerLabel = analysis.layerLabel
+                if (analysis.layerUsed == 3 && analysis.visionFallbackBitmap != null) {
+                    usedScreenshot = true
+                }
 
                 // Hybrid Routing:
-                // 1) Simple commands run locally through rules first (offline, <10ms)
+                // 1) Cheapest Layer: Simple commands run locally through deterministic rules first (0ms, 0 cost)
                 val rulePlan: JarvisLlmPlan? = if (step == 0 && (settings.offlineFirstMode || settings.offlineOnlyMode)) {
                     offlineEngine.tryParseOffline(command, snapshot)
                 } else {
@@ -269,96 +277,177 @@ class CommandCoordinator(
                 var sentJsonForStep = "Rule Engine (Offline)"
                 var rawJsonForStep = ""
 
-                val plan: JarvisLlmPlan = if (rulePlan != null) {
-                    rawJsonForStep = rulePlan.rawJson
-                    rulePlan
-                } else if (settings.offlineOnlyMode) {
-                    // Try on-device LiteRT-LM model when 100% offline mode is on
-                    val localPath = localLlmEngine.resolveBestInstalledModelPath(settings.localLlmModelPath)
-                    if (localPath != null && settings.useLocalLlmFallback) {
-                        val localRes = localLlmEngine.planCommand(
-                            modelPath = localPath,
-                            command = command,
-                            screenPrompt = snapshot.toCompactPrompt(),
-                            installedAppsHint = appRepo.getTopAppHints(25)
-                        )
-                        localRes.getOrElse { err ->
-                            failureMessage = err.localizedMessage ?: "Offline model failed"
-                            null
-                        }?.also {
-                            sentJsonForStep = "Local LiteRT-LM Prompt:\n$command\n${snapshot.toCompactPrompt()}"
-                            rawJsonForStep = it.rawJson
-                        } ?: break
-                    } else {
-                        failureMessage = "Offline rules didn't match \"$command\" and no local .litertlm model is downloaded yet."
-                        break
-                    }
-                } else {
-                    // 2) Complex screen-control & general tasks go to Cloud API (multi-key + 120s timeout + retries + JSON repair)
-                    var fallbackBitmap: Bitmap? = null
-                    if (accessibility != null && snapshot.isTreeEmpty && !snapshot.blockedByAppAccess) {
-                        fallbackBitmap = accessibility.captureFallbackScreenshotIfEmpty(snapshot.packageName)
-                        if (fallbackBitmap != null) {
-                            usedScreenshot = true
-                        }
-                    }
-
-                    val cloudRes = try {
-                        val keysOrder = apiKeyVault.getFallbackOrder()
-                        llmPlanner.planWithMultiKeyFallback(
-                            command = command,
-                            screenPrompt = snapshot.toCompactPrompt(),
-                            installedAppsHint = appRepo.getTopAppHints(limit = 40),
-                            stepIndex = step,
-                            previousActionsSummary = allResults.joinToString("; ") {
-                                "${it.action.action.wireName}(${it.action.target}) -> ${it.detail}"
-                            },
-                            keysInOrder = keysOrder,
-                            fallbackScreenshot = fallbackBitmap,
-                            onKeyModelAutoUpdated = { keyId, models, newModel ->
-                                apiKeyVault.updateModelsForKey(keyId, models, newModel)
-                            },
-                            onKeyFailed = { keyId, err ->
-                                apiKeyVault.recordKeyError(keyId, err)
-                            }
-                        )
-                    } finally {
-                        fallbackBitmap?.recycle()
-                    }
-
-                    if (cloudRes.isSuccess) {
-                        val trace = cloudRes.getOrThrow()
-                        sentJsonForStep = trace.sentPromptJson
-                        rawJsonForStep = trace.rawReceivedJson
-                        trace.plan
-                    } else {
-                        // 3) Cloud failed -> fall back to on-device LiteRT-LM model if installed!
-                        val cloudErr = cloudRes.exceptionOrNull()?.localizedMessage ?: "Cloud API failed"
-                        val localPath = if (settings.useLocalLlmFallback) {
-                            localLlmEngine.resolveBestInstalledModelPath(settings.localLlmModelPath)
-                        } else {
-                            null
-                        }
-                        if (localPath != null) {
-                            stateBus.setPhase(EnginePhase.THINKING, "Cloud failed, using local mini LLM...")
+                val plan: JarvisLlmPlan = try {
+                    if (rulePlan != null) {
+                        rawJsonForStep = rulePlan.rawJson
+                        rulePlan
+                    } else if (settings.offlineOnlyMode) {
+                        // Try on-device LiteRT-LM model when 100% offline mode is ON
+                        val localPath = localLlmEngine.resolveBestInstalledModelPath(settings.localLlmModelPath)
+                        if (localPath != null && settings.useLocalLlmFallback) {
                             val localRes = localLlmEngine.planCommand(
                                 modelPath = localPath,
                                 command = command,
-                                screenPrompt = snapshot.toCompactPrompt(),
+                                screenPrompt = lastNodeTreeSnapshot,
                                 installedAppsHint = appRepo.getTopAppHints(25)
                             )
-                            localRes.getOrElse {
-                                failureMessage = cloudErr
+                            localRes.getOrElse { err ->
+                                failureMessage = err.localizedMessage ?: "Offline model failed"
                                 null
                             }?.also {
-                                sentJsonForStep = "Cloud Fallback ($cloudErr) -> Local LiteRT-LM"
+                                sentJsonForStep = "Local LiteRT-LM Prompt:\n$command\n$lastNodeTreeSnapshot"
                                 rawJsonForStep = it.rawJson
                             } ?: break
                         } else {
-                            failureMessage = cloudErr
+                            failureMessage = "Offline rules didn't match \"$command\" and no local .litertlm model is downloaded yet."
                             break
                         }
+                    } else {
+                        // 2) Free-First Cloud Routing (FREE priority -> UNKNOWN -> PAID if explicitly allowed)
+                        val liveSettings = prefsRepo.settings.first()
+                        val routing = apiKeyVault.getFreeFirstRoutingOrder(
+                            allowPaidApis = liveSettings.allowPaidApis,
+                            dailyCallCap = liveSettings.dailyCallCap,
+                            dailyPaidCallCap = liveSettings.dailyPaidCallCap
+                        )
+
+                        val firstKeyIsPaid = routing.eligibleKeys.firstOrNull()?.tier == KeyTier.PAID
+                        var paidApproved = true
+                        if (firstKeyIsPaid && !liveSettings.paidWarningConfirmed) {
+                            paidApproved = askVoiceConfirmation(
+                                "This key may be billed. Only a paid API key is currently available. Should I continue?",
+                                liveSettings
+                            )
+                            if (paidApproved) {
+                                prefsRepo.setPaidWarningConfirmed(true)
+                            }
+                        }
+
+                        if (!paidApproved || (routing.eligibleKeys.isEmpty() && routing.blockedReason != null)) {
+                            val reason = if (!paidApproved) {
+                                "Paid API usage declined by user."
+                            } else {
+                                routing.blockedReason ?: "No eligible API keys."
+                            }
+                            if (routing.allFreeOnCooldown && liveSettings.speakResponses) {
+                                ttsManager.speakAndAwait(
+                                    "All free API keys are on cooldown. Switching to local model.",
+                                    liveSettings.ttsRate
+                                )
+                            } else if (liveSettings.speakResponses && reason.contains("cooldown", true)) {
+                                ttsManager.speakAndAwait(reason, liveSettings.ttsRate)
+                            }
+
+                            val localPath = if (liveSettings.useLocalLlmFallback) {
+                                localLlmEngine.resolveBestInstalledModelPath(liveSettings.localLlmModelPath)
+                            } else {
+                                null
+                            }
+                            if (localPath != null) {
+                                stateBus.setPhase(EnginePhase.THINKING, "$reason Using local model...")
+                                val localRes = localLlmEngine.planCommand(
+                                    modelPath = localPath,
+                                    command = command,
+                                    screenPrompt = lastNodeTreeSnapshot,
+                                    installedAppsHint = appRepo.getTopAppHints(25)
+                                )
+                                localRes.getOrElse { err ->
+                                    failureMessage = "$reason Local model fallback error: ${err.localizedMessage}"
+                                    null
+                                }?.also {
+                                    sentJsonForStep = "$reason -> Local LiteRT-LM"
+                                    rawJsonForStep = it.rawJson
+                                } ?: break
+                            } else {
+                                failureMessage = "$reason Add/enable a free key or install a local model."
+                                break
+                            }
+                        } else {
+                            // Low confidence triggers stronger model escalation (e.g. previous step failed or empty OCR/tree)
+                            val lowConfidence = allResults.any { !it.success } ||
+                                (step >= 1 && snapshot.elements.size < 2)
+
+                            val cloudRes = llmPlanner.planWithMultiKeyFallback(
+                                command = command,
+                                screenPrompt = lastNodeTreeSnapshot,
+                                installedAppsHint = appRepo.getTopAppHints(limit = 40),
+                                stepIndex = step,
+                                previousActionsSummary = allResults.joinToString("; ") {
+                                    "${it.action.action.wireName}(${it.action.target}) -> ${it.detail}"
+                                },
+                                keysInOrder = routing.eligibleKeys,
+                                fallbackScreenshot = analysis.visionFallbackBitmap,
+                                preferStrongerModel = lowConfidence,
+                                onKeyModelAutoUpdated = { keyId, models, newModel, caps ->
+                                    apiKeyVault.updateModelsForKey(keyId, models, newModel, caps)
+                                },
+                                onKeyCapabilitiesDetected = { keyId, modelId, caps ->
+                                    apiKeyVault.updateModelCapabilities(keyId, modelId, caps)
+                                },
+                                onKeyHttpFailure = { keyId, isRateLimit, retryAfterMs, isBilling, errorMsg ->
+                                    when {
+                                        isBilling -> apiKeyVault.markNeedsBilling(keyId, errorMsg)
+                                        isRateLimit -> apiKeyVault.markCooldown(keyId, retryAfterMs ?: 60_000L, errorMsg)
+                                        else -> apiKeyVault.recordKeyError(keyId, errorMsg)
+                                    }
+                                }
+                            )
+
+                            if (cloudRes.isSuccess) {
+                                val trace = cloudRes.getOrThrow()
+                                trace.keyEntryIdUsed?.let { usedId ->
+                                    apiKeyVault.incrementUsageToday(usedId)
+                                }
+                                sentJsonForStep = trace.sentPromptJson
+                                rawJsonForStep = trace.rawReceivedJson
+                                trace.plan
+                            } else {
+                                // Check whether all free keys are now on cooldown after retries/failures
+                                val postRouting = apiKeyVault.getFreeFirstRoutingOrder(
+                                    allowPaidApis = liveSettings.allowPaidApis,
+                                    dailyCallCap = liveSettings.dailyCallCap,
+                                    dailyPaidCallCap = liveSettings.dailyPaidCallCap
+                                )
+                                val cloudErr = cloudRes.exceptionOrNull()?.localizedMessage ?: "Cloud API failed"
+                                val localPath = if (liveSettings.useLocalLlmFallback) {
+                                    localLlmEngine.resolveBestInstalledModelPath(liveSettings.localLlmModelPath)
+                                } else {
+                                    null
+                                }
+                                if (postRouting.allFreeOnCooldown && liveSettings.speakResponses) {
+                                    ttsManager.speakAndAwait(
+                                        if (localPath != null) {
+                                            "All free API keys are on cooldown. Falling back to local model."
+                                        } else {
+                                            "All free API keys are on cooldown."
+                                        },
+                                        liveSettings.ttsRate
+                                    )
+                                }
+                                if (localPath != null) {
+                                    stateBus.setPhase(EnginePhase.THINKING, "Cloud failed, using local mini LLM...")
+                                    val localRes = localLlmEngine.planCommand(
+                                        modelPath = localPath,
+                                        command = command,
+                                        screenPrompt = lastNodeTreeSnapshot,
+                                        installedAppsHint = appRepo.getTopAppHints(25)
+                                    )
+                                    localRes.getOrElse {
+                                        failureMessage = cloudErr
+                                        null
+                                    }?.also {
+                                        sentJsonForStep = "Cloud Fallback ($cloudErr) -> Local LiteRT-LM"
+                                        rawJsonForStep = it.rawJson
+                                    } ?: break
+                                } else {
+                                    failureMessage = cloudErr
+                                    break
+                                }
+                            }
+                        }
                     }
+                } finally {
+                    analysis.recycleBitmapIfUnused()
                 }
 
                 engineUsed = plan.sourceEngine
@@ -372,7 +461,8 @@ class CommandCoordinator(
                         lastRawJson = rawPlans.joinToString("\n\n"),
                         lastFilteredNodeTree = lastNodeTreeSnapshot,
                         lastEngineUsed = engineUsed,
-                        usedScreenshotFallback = usedScreenshot
+                        usedScreenshotFallback = usedScreenshot,
+                        screenAnalysisLayer = lastLayerLabel
                     )
                 }
 
