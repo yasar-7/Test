@@ -9,7 +9,16 @@ enum class JarvisActionType(val wireName: String) {
     BACK("back"),
     HOME("home"),
     OPEN_APP("open_app"),
-    WAIT("wait");
+    WAIT("wait"),
+    CALL("call"),
+    SEND_SMS("send_sms"),
+    SEARCH_WEB("search_web"),
+    FLASHLIGHT("flashlight"),
+    VOLUME("volume"),
+    MEDIA("media"),
+    SET_ALARM("set_alarm"),
+    SET_TIMER("set_timer"),
+    OPEN_SETTINGS("open_settings");
 
     companion object {
         fun fromWire(value: String): JarvisActionType {
@@ -29,7 +38,8 @@ data class JarvisLlmPlan(
     val actions: List<JarvisPlannedAction>,
     val spokenReply: String,
     val done: Boolean,
-    val rawJson: String
+    val rawJson: String,
+    val sourceEngine: String = "Gemini"
 )
 
 data class ActionExecutionResult(

@@ -1,16 +1,18 @@
 package com.example.voice
 
 import android.graphics.Bitmap
-import android.util.Log
 import com.example.accessibility.JarvisAccessibilityService
 import com.example.ai.ActionExecutionResult
+import com.example.ai.JarvisLlmPlan
 import com.example.ai.JarvisLlmPlanner
+import com.example.ai.OfflineCommandEngine
 import com.example.ai.ScreenSnapshot
 import com.example.data.local.CommandLogEntity
 import com.example.data.prefs.JarvisPreferencesRepository
 import com.example.data.prefs.JarvisSettings
 import com.example.data.repo.AppPackageRepository
 import com.example.data.repo.CommandHistoryRepository
+import com.example.device.DeviceActionExecutor
 import com.example.state.EnginePhase
 import com.example.state.JarvisStateBus
 import kotlinx.coroutines.delay
@@ -18,13 +20,13 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-private const val TAG = "CommandCoordinator"
-
 class CommandCoordinator(
     private val stateBus: JarvisStateBus,
     private val ttsManager: JarvisTtsManager,
     private val speechListener: SpeechCommandListener,
+    private val offlineEngine: OfflineCommandEngine,
     private val llmPlanner: JarvisLlmPlanner,
+    private val deviceExecutor: DeviceActionExecutor,
     private val appRepo: AppPackageRepository,
     private val historyRepo: CommandHistoryRepository,
     private val prefsRepo: JarvisPreferencesRepository
@@ -134,12 +136,13 @@ class CommandCoordinator(
         var usedScreenshot = false
         var activePkg = "none"
         var failureMessage: String? = null
+        var engineUsed = ""
 
         val maxSteps = settings.maxStepsPerCommand.coerceIn(1, 5)
         for (step in 0 until maxSteps) {
             stateBus.setPhase(
                 EnginePhase.THINKING,
-                if (step == 0) "Analyzing screen & planning..." else "Planning step ${step + 1}..."
+                if (step == 0) "Understanding command..." else "Planning step ${step + 1}..."
             )
 
             val accessibility = JarvisAccessibilityService.instance
@@ -147,34 +150,51 @@ class CommandCoordinator(
                 ?: ScreenSnapshot(packageName = "accessibility_disabled", elements = emptyList())
             activePkg = snapshot.packageName
 
-            var fallbackBitmap: Bitmap? = null
-            if (accessibility != null && snapshot.isTreeEmpty) {
-                fallbackBitmap = accessibility.captureFallbackScreenshotIfEmpty()
-                if (fallbackBitmap != null) {
-                    usedScreenshot = true
-                }
+            // Step 0 fast-path: Offline Small Intent Engine (0ms network, works offline & no key)
+            val offlinePlan: JarvisLlmPlan? = if (step == 0 && (settings.offlineFirstMode || settings.offlineOnlyMode)) {
+                offlineEngine.tryParseOffline(command, snapshot)
+            } else {
+                null
             }
 
-            val planResult = try {
-                llmPlanner.planNextStep(
-                    command = command,
-                    screenPrompt = snapshot.toCompactPrompt(),
-                    installedAppsHint = appRepo.getTopAppHints(),
-                    stepIndex = step,
-                    previousActionsSummary = allResults.joinToString("; ") {
-                        "${it.action.action.wireName}(${it.action.target}) -> ${it.detail}"
-                    },
-                    fallbackScreenshot = fallbackBitmap
-                )
-            } finally {
-                fallbackBitmap?.recycle()
-            }
-
-            val plan = planResult.getOrElse { error ->
-                failureMessage = error.localizedMessage ?: "Planning failed."
+            val plan: JarvisLlmPlan = if (offlinePlan != null) {
+                offlinePlan
+            } else if (settings.offlineOnlyMode) {
+                failureMessage = "Offline mode couldn't match \"$command\". Try \"Open YouTube\", \"Call Mom\", \"Flashlight on\", \"Volume up\", or disable Offline-Only mode."
                 break
+            } else {
+                var fallbackBitmap: Bitmap? = null
+                if (accessibility != null && snapshot.isTreeEmpty) {
+                    fallbackBitmap = accessibility.captureFallbackScreenshotIfEmpty()
+                    if (fallbackBitmap != null) {
+                        usedScreenshot = true
+                    }
+                }
+
+                val planResult = try {
+                    llmPlanner.planNextStep(
+                        command = command,
+                        screenPrompt = snapshot.toCompactPrompt(),
+                        installedAppsHint = appRepo.getTopAppHints(),
+                        stepIndex = step,
+                        previousActionsSummary = allResults.joinToString("; ") {
+                            "${it.action.action.wireName}(${it.action.target}) -> ${it.detail}"
+                        },
+                        customApiKey = settings.customGeminiApiKey,
+                        customModelId = settings.customModelId,
+                        fallbackScreenshot = fallbackBitmap
+                    )
+                } finally {
+                    fallbackBitmap?.recycle()
+                }
+
+                planResult.getOrElse { error ->
+                    failureMessage = error.localizedMessage ?: "Planning failed."
+                    null
+                } ?: break
             }
 
+            engineUsed = plan.sourceEngine
             rawPlans.add(plan.rawJson)
             finalReply = plan.spokenReply
 
@@ -184,13 +204,14 @@ class CommandCoordinator(
                     "Running ${plan.actions.size} action(s)..."
                 )
                 for (plannedAction in plan.actions) {
-                    val result = if (accessibility != null) {
-                        accessibility.executeAction(plannedAction, snapshot, appRepo)
-                    } else if (plannedAction.action.wireName == "open_app") {
-                        val (ok, msg) = appRepo.launchApp(plannedAction.target.ifBlank { plannedAction.text })
-                        ActionExecutionResult(plannedAction, ok, msg)
-                    } else {
-                        ActionExecutionResult(
+                    val result = when {
+                        deviceExecutor.canHandleDirectly(plannedAction.action) ->
+                            deviceExecutor.execute(plannedAction)
+
+                        accessibility != null ->
+                            accessibility.executeAction(plannedAction, snapshot, appRepo)
+
+                        else -> ActionExecutionResult(
                             plannedAction,
                             false,
                             "Enable Jarvis Accessibility Service to execute ${plannedAction.action.wireName}"
@@ -217,6 +238,7 @@ class CommandCoordinator(
                     phase = EnginePhase.ERROR,
                     statusDetail = failureMessage,
                     lastError = failureMessage,
+                    lastEngineUsed = engineUsed,
                     usedScreenshotFallback = usedScreenshot
                 )
             }
@@ -224,11 +246,16 @@ class CommandCoordinator(
                 ttsManager.speakAndAwait(failureMessage, settings.ttsRate)
             }
         } else {
-            val replyToSpeak = finalReply.ifBlank { "Done, boss." }
+            val replyToSpeak = if (allResults.any { !it.success }) {
+                allResults.firstOrNull { !it.success }?.detail ?: finalReply
+            } else {
+                finalReply.ifBlank { "Done, boss." }
+            }
             stateBus.update {
                 it.copy(
                     lastSpokenReply = replyToSpeak,
                     lastRawJson = rawPlans.lastOrNull().orEmpty(),
+                    lastEngineUsed = engineUsed,
                     lastExecutions = allResults.toList(),
                     usedScreenshotFallback = usedScreenshot,
                     statusDetail = replyToSpeak

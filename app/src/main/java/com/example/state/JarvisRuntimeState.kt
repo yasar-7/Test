@@ -12,8 +12,8 @@ enum class EnginePhase(val label: String) {
     WAKE_LISTENING("Listening for \"Hey Jarvis\""),
     GREETING("Speaking \"I hear you, boss\""),
     LISTENING_COMMAND("Listening for command..."),
-    THINKING("Planning with Gemini..."),
-    EXECUTING("Executing screen actions..."),
+    THINKING("Planning..."),
+    EXECUTING("Executing actions..."),
     ERROR("Attention needed")
 }
 
@@ -25,6 +25,7 @@ data class JarvisLiveState(
     val lastCommand: String = "",
     val lastSpokenReply: String = "",
     val lastRawJson: String = "",
+    val lastEngineUsed: String = "",
     val lastExecutions: List<ActionExecutionResult> = emptyList(),
     val latestSnapshot: ScreenSnapshot? = null,
     val usedScreenshotFallback: Boolean = false,

@@ -19,30 +19,53 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.BatterySaver
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.data.prefs.JarvisSettings
 import com.example.ui.SystemReadiness
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.ArcCyan
+import com.example.ui.theme.CoralError
 import com.example.ui.theme.EmeraldActive
 import com.example.ui.theme.GlassBorder
 import com.example.ui.theme.PanelElevated
@@ -57,9 +80,16 @@ fun SetupScreen(
     readiness: SystemReadiness,
     settings: JarvisSettings,
     cachedAppCount: Int,
+    apiKeyStatus: Pair<Boolean, String>?,
+    isVerifyingKey: Boolean,
     onRequestPermissions: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onOpenBatterySettings: () -> Unit,
+    onSaveAndVerifyApiKey: (String, String) -> Unit,
+    onClearApiKey: () -> Unit,
+    onModelChange: (String) -> Unit,
+    onOfflineFirstChange: (Boolean) -> Unit,
+    onOfflineOnlyChange: (Boolean) -> Unit,
     onWakeSensitivityChange: (Float) -> Unit,
     onPreferOfflineSpeechChange: (Boolean) -> Unit,
     onSpeakResponsesChange: (Boolean) -> Unit,
@@ -67,6 +97,15 @@ fun SetupScreen(
     onMaxStepsChange: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var apiKeyDraft by rememberSaveable { mutableStateOf(settings.customGeminiApiKey) }
+    var showApiKey by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(settings.customGeminiApiKey) {
+        if (apiKeyDraft.isEmpty() && settings.customGeminiApiKey.isNotEmpty()) {
+            apiKeyDraft = settings.customGeminiApiKey
+        }
+    }
+
     val memStats = remember {
         val rt = Runtime.getRuntime()
         val usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024)
@@ -92,10 +131,196 @@ fun SetupScreen(
                 color = MaterialTheme.colorScheme.onBackground
             )
             Text(
-                text = "Configure screen-off wake detection, Accessibility control, and 4GB RAM tuning",
+                text = "Inject your Gemini API key for full phone automation, or run the built-in Offline Small Engine",
                 style = MaterialTheme.typography.bodyMedium,
                 color = TextSecondary
             )
+
+            // API Key Injection Card
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = PanelSurface),
+                border = BorderStroke(1.dp, ArcCyan.copy(alpha = 0.4f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.Key,
+                            contentDescription = null,
+                            tint = ArcCyan,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "GEMINI API KEY INJECT",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = ArcCyan
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Paste a Gemini API key from Google AI Studio to unlock full cloud reasoning and screen control directly on your phone.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextSecondary
+                    )
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    OutlinedTextField(
+                        value = apiKeyDraft,
+                        onValueChange = { apiKeyDraft = it },
+                        label = { Text("Gemini API Key (AIza...)") },
+                        singleLine = true,
+                        visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(
+                                onClick = { showApiKey = !showApiKey },
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (showApiKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = if (showApiKey) "Hide API key" else "Show API key",
+                                    tint = TextSecondary
+                                )
+                            }
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ArcCyan,
+                            unfocusedBorderColor = GlassBorder,
+                            focusedContainerColor = PanelElevated,
+                            unfocusedContainerColor = PanelElevated
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("gemini_api_key_input")
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf("gemini-2.5-flash", "gemini-2.5-flash-lite").forEach { modelId ->
+                            FilterChip(
+                                selected = settings.customModelId == modelId,
+                                onClick = { onModelChange(modelId) },
+                                label = { Text(modelId, style = MaterialTheme.typography.labelMedium) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = ArcCyan,
+                                    selectedLabelColor = VoidObsidian,
+                                    containerColor = PanelElevated,
+                                    labelColor = TextSecondary
+                                ),
+                                modifier = Modifier.height(40.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = { onSaveAndVerifyApiKey(apiKeyDraft, settings.customModelId) },
+                            enabled = !isVerifyingKey,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ArcCyan,
+                                contentColor = VoidObsidian
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("save_verify_api_key_button")
+                        ) {
+                            if (isVerifyingKey) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    color = VoidObsidian,
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Testing...")
+                            } else {
+                                Text("Save & Verify Key")
+                            }
+                        }
+
+                        if (settings.customGeminiApiKey.isNotBlank() || apiKeyDraft.isNotBlank()) {
+                            OutlinedButton(
+                                onClick = {
+                                    apiKeyDraft = ""
+                                    onClearApiKey()
+                                },
+                                border = BorderStroke(1.dp, CoralError.copy(alpha = 0.5f)),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = CoralError),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("clear_api_key_button")
+                            ) {
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Clear key", modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+
+                    if (apiKeyStatus != null) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = apiKeyStatus.second,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (apiKeyStatus.first) EmeraldActive else CoralError
+                        )
+                    }
+                }
+            }
+
+            // Offline Small Engine Card
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = PanelSurface),
+                border = BorderStroke(1.dp, GlassBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.Bolt,
+                            contentDescription = null,
+                            tint = EmeraldActive,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "OFFLINE SMALL INTENT ENGINE",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = EmeraldActive
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    SettingToggleRow(
+                        title = "Offline-First Fast Path",
+                        subtitle = "Run Open App, Call, SMS, Flashlight, Volume, Alarms & Scroll locally in <10ms",
+                        checked = settings.offlineFirstMode,
+                        tag = "offline_first_switch",
+                        onCheckedChange = onOfflineFirstChange
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    SettingToggleRow(
+                        title = "100% Offline Mode",
+                        subtitle = "Disable cloud LLM and use only the local Small Engine",
+                        checked = settings.offlineOnlyMode,
+                        tag = "offline_only_switch",
+                        onCheckedChange = onOfflineOnlyChange
+                    )
+                }
+            }
 
             // Setup Checklist Card
             Card(
@@ -122,6 +347,21 @@ fun SetupScreen(
                         icon = Icons.Rounded.Mic,
                         completed = readiness.hasMicPermission && readiness.hasNotificationPermission,
                         tag = "setup_permissions_row",
+                        onClick = onRequestPermissions
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    SetupActionRow(
+                        title = "Phone Calls & Contacts",
+                        subtitle = if (readiness.hasPhonePermissions) {
+                            "Granted • Can call contacts directly by voice"
+                        } else {
+                            "Tap to grant CALL_PHONE & READ_CONTACTS"
+                        },
+                        icon = Icons.Rounded.Call,
+                        completed = readiness.hasPhonePermissions,
+                        tag = "setup_phone_permissions_row",
                         onClick = onRequestPermissions
                     )
 

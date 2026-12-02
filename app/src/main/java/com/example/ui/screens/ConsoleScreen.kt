@@ -23,8 +23,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AccessibilityNew
+import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -58,6 +60,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.prefs.JarvisSettings
 import com.example.state.EnginePhase
 import com.example.state.JarvisLiveState
 import com.example.ui.SystemReadiness
@@ -77,16 +80,24 @@ import com.example.ui.theme.VoidObsidian
 fun ConsoleScreen(
     liveState: JarvisLiveState,
     readiness: SystemReadiness,
+    settings: JarvisSettings,
     cachedAppCount: Int,
     onToggleWakeService: () -> Unit,
     onTriggerVoiceCommand: () -> Unit,
     onSubmitTextCommand: (String) -> Unit,
     onRequestPermissions: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
+    onOpenEngineSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var quickCommand by rememberSaveable { mutableStateOf("") }
     val keyboard = LocalSoftwareKeyboardController.current
+
+    val engineSubtitle = when {
+        settings.offlineOnlyMode -> "Offline Small Engine Only • $cachedAppCount apps"
+        settings.customGeminiApiKey.isNotBlank() -> "Offline + Key (${settings.customModelId}) • $cachedAppCount apps"
+        else -> "Offline + Firebase AI • $cachedAppCount apps"
+    }
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -106,16 +117,18 @@ fun ConsoleScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "JARVIS",
                         style = MaterialTheme.typography.displaySmall,
                         color = MaterialTheme.colorScheme.onBackground
                     )
                     Text(
-                        text = "$cachedAppCount apps indexed • Compact Node Engine",
+                        text = engineSubtitle,
                         style = MaterialTheme.typography.labelMedium,
-                        color = TextSecondary
+                        color = TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
@@ -125,7 +138,7 @@ fun ConsoleScreen(
                 )
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
             // Readiness Chips
             Row(
@@ -142,6 +155,20 @@ fun ConsoleScreen(
                     onClick = onRequestPermissions
                 )
                 ReadinessChip(
+                    label = if (readiness.hasPhonePermissions) "Calls Ready" else "Grant Calls",
+                    ok = readiness.hasPhonePermissions,
+                    icon = Icons.Rounded.Call,
+                    tag = "readiness_calls_chip",
+                    onClick = onRequestPermissions
+                )
+                ReadinessChip(
+                    label = if (settings.customGeminiApiKey.isNotBlank()) "API Key Set" else "Inject API Key",
+                    ok = settings.customGeminiApiKey.isNotBlank(),
+                    icon = Icons.Rounded.Key,
+                    tag = "readiness_apikey_chip",
+                    onClick = onOpenEngineSettings
+                )
+                ReadinessChip(
                     label = if (readiness.accessibilityEnabled) "Screen Control On" else "Enable Accessibility",
                     ok = readiness.accessibilityEnabled,
                     icon = Icons.Rounded.AccessibilityNew,
@@ -149,7 +176,7 @@ fun ConsoleScreen(
                     onClick = onOpenAccessibilitySettings
                 )
                 ReadinessChip(
-                    label = if (readiness.hasNotificationPermission) "Service Alerts On" else "Grant Alerts",
+                    label = if (readiness.hasNotificationPermission) "Alerts On" else "Grant Alerts",
                     ok = readiness.hasNotificationPermission,
                     icon = Icons.Rounded.NotificationsActive,
                     tag = "readiness_notification_chip",
@@ -157,7 +184,7 @@ fun ConsoleScreen(
                 )
             }
 
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(18.dp))
 
             // Central Voice Core Orb
             JarvisOrb(
@@ -179,11 +206,11 @@ fun ConsoleScreen(
                 text = liveState.statusDetail,
                 style = MaterialTheme.typography.titleMedium,
                 color = if (liveState.phase == EnginePhase.ERROR) CoralError else ArcCyan,
-                maxLines = 2,
+                maxLines = 3,
                 overflow = TextOverflow.Ellipsis
             )
 
-            Spacer(modifier = Modifier.height(18.dp))
+            Spacer(modifier = Modifier.height(16.dp))
 
             // Primary Controls
             Row(
@@ -251,7 +278,7 @@ fun ConsoleScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(18.dp))
+            Spacer(modifier = Modifier.height(16.dp))
 
             // Quick Text Command Bar
             OutlinedTextField(
@@ -259,7 +286,7 @@ fun ConsoleScreen(
                 onValueChange = { quickCommand = it },
                 placeholder = {
                     Text(
-                        text = "Type a command (e.g. \"Open Settings\")",
+                        text = "Try \"Open YouTube\", \"Call Mom\", \"Flashlight on\"",
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextMuted
                     )
@@ -324,10 +351,12 @@ fun ConsoleScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 listOf(
+                    "Open YouTube",
                     "Open Settings",
-                    "What is on my screen?",
+                    "Flashlight on",
+                    "Volume up",
                     "Scroll down",
-                    "Go home"
+                    "What is on my screen?"
                 ).forEachIndexed { idx, prompt ->
                     AssistChip(
                         onClick = { onSubmitTextCommand(prompt) },
@@ -342,7 +371,7 @@ fun ConsoleScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(18.dp))
 
             // Live Execution Telemetry Card
             AnimatedVisibility(
@@ -430,23 +459,15 @@ private fun ExecutionTelemetryCard(liveState: JarvisLiveState) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "LAST PIPELINE",
+                    text = liveState.lastEngineUsed.ifBlank { "PIPELINE" }.uppercase(),
                     style = MaterialTheme.typography.labelMedium,
                     color = ArcCyan
                 )
-                if (liveState.usedScreenshotFallback) {
-                    Text(
-                        text = "EMPTY-TREE SCREENSHOT",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = AmberWarning
-                    )
-                } else {
-                    Text(
-                        text = "NODE TREE MODE",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = EmeraldActive
-                    )
-                }
+                Text(
+                    text = if (liveState.usedScreenshotFallback) "EMPTY-TREE SCREENSHOT" else "FAST EXECUTION",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (liveState.usedScreenshotFallback) AmberWarning else EmeraldActive
+                )
             }
 
             if (liveState.lastCommand.isNotBlank()) {

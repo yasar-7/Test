@@ -128,6 +128,8 @@ private fun JarvisAppRoot(
     val cachedApps by viewModel.cachedApps.collectAsStateWithLifecycle()
     val commandLogs by viewModel.commandLogs.collectAsStateWithLifecycle()
     val bannerMessage by viewModel.indexBanner.collectAsStateWithLifecycle()
+    val apiKeyStatus by viewModel.apiKeyStatus.collectAsStateWithLifecycle()
+    val isVerifyingKey by viewModel.isVerifyingKey.collectAsStateWithLifecycle()
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -138,6 +140,8 @@ private fun JarvisAppRoot(
     val requestAllPermissions = {
         val perms = buildList {
             add(Manifest.permission.RECORD_AUDIO)
+            add(Manifest.permission.CALL_PHONE)
+            add(Manifest.permission.READ_CONTACTS)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
             }
@@ -260,12 +264,14 @@ private fun JarvisAppRoot(
                             ConsoleScreen(
                                 liveState = liveState,
                                 readiness = readiness,
+                                settings = settings,
                                 cachedAppCount = cachedApps.size,
                                 onToggleWakeService = { viewModel.toggleWakeService() },
                                 onTriggerVoiceCommand = { viewModel.triggerVoiceCommand() },
                                 onSubmitTextCommand = { viewModel.submitTextCommand(it) },
                                 onRequestPermissions = requestAllPermissions,
-                                onOpenAccessibilitySettings = openAccessibilitySettings
+                                onOpenAccessibilitySettings = openAccessibilitySettings,
+                                onOpenEngineSettings = { navigateTo(JarvisNavDestination.Setup.route) }
                             )
                         }
                         composable(JarvisNavDestination.Inspector.route) {
@@ -286,9 +292,18 @@ private fun JarvisAppRoot(
                                 readiness = readiness,
                                 settings = settings,
                                 cachedAppCount = cachedApps.size,
+                                apiKeyStatus = apiKeyStatus,
+                                isVerifyingKey = isVerifyingKey,
                                 onRequestPermissions = requestAllPermissions,
                                 onOpenAccessibilitySettings = openAccessibilitySettings,
                                 onOpenBatterySettings = openBatterySettings,
+                                onSaveAndVerifyApiKey = { key, model ->
+                                    viewModel.saveAndVerifyApiKey(key, model)
+                                },
+                                onClearApiKey = { viewModel.clearCustomApiKey() },
+                                onModelChange = { viewModel.updateCustomModelId(it) },
+                                onOfflineFirstChange = { viewModel.updateOfflineFirstMode(it) },
+                                onOfflineOnlyChange = { viewModel.updateOfflineOnlyMode(it) },
                                 onWakeSensitivityChange = { viewModel.updateWakeSensitivity(it) },
                                 onPreferOfflineSpeechChange = { viewModel.updatePreferOfflineSpeech(it) },
                                 onSpeakResponsesChange = { viewModel.updateSpeakResponses(it) },

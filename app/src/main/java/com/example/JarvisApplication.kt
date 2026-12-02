@@ -2,10 +2,12 @@ package com.example
 
 import android.app.Application
 import com.example.ai.JarvisLlmPlanner
+import com.example.ai.OfflineCommandEngine
 import com.example.data.local.JarvisDatabase
 import com.example.data.prefs.JarvisPreferencesRepository
 import com.example.data.repo.AppPackageRepository
 import com.example.data.repo.CommandHistoryRepository
+import com.example.device.DeviceActionExecutor
 import com.example.state.JarvisStateBus
 import com.example.voice.CommandCoordinator
 import com.example.voice.JarvisTtsManager
@@ -28,6 +30,14 @@ class JarvisApplication : Application() {
 
     val ttsManager: JarvisTtsManager by lazy { JarvisTtsManager(this) }
 
+    val deviceExecutor: DeviceActionExecutor by lazy {
+        DeviceActionExecutor(this, appPackageRepo)
+    }
+
+    val offlineEngine: OfflineCommandEngine by lazy {
+        OfflineCommandEngine(appPackageRepo)
+    }
+
     val llmPlanner: JarvisLlmPlanner by lazy { JarvisLlmPlanner() }
 
     val commandCoordinator: CommandCoordinator by lazy {
@@ -35,7 +45,9 @@ class JarvisApplication : Application() {
             stateBus = stateBus,
             ttsManager = ttsManager,
             speechListener = SpeechCommandListener(this),
+            offlineEngine = offlineEngine,
             llmPlanner = llmPlanner,
+            deviceExecutor = deviceExecutor,
             appRepo = appPackageRepo,
             historyRepo = historyRepo,
             prefsRepo = prefsRepo

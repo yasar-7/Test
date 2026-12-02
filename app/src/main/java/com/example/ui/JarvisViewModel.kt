@@ -27,6 +27,7 @@ import kotlinx.coroutines.launch
 data class SystemReadiness(
     val hasMicPermission: Boolean = false,
     val hasNotificationPermission: Boolean = true,
+    val hasPhonePermissions: Boolean = false,
     val accessibilityEnabled: Boolean = false
 )
 
@@ -50,6 +51,12 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private val _indexBanner = MutableStateFlow<String?>(null)
     val indexBanner: StateFlow<String?> = _indexBanner.asStateFlow()
 
+    private val _apiKeyStatus = MutableStateFlow<Pair<Boolean, String>?>(null)
+    val apiKeyStatus: StateFlow<Pair<Boolean, String>?> = _apiKeyStatus.asStateFlow()
+
+    private val _isVerifyingKey = MutableStateFlow(false)
+    val isVerifyingKey: StateFlow<Boolean> = _isVerifyingKey.asStateFlow()
+
     init {
         viewModelScope.launch {
             app.appPackageRepo.ensureIndexed()
@@ -67,11 +74,16 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         } else {
             true
         }
+        val callOk = ContextCompat.checkSelfPermission(ctx, Manifest.permission.CALL_PHONE) ==
+            PackageManager.PERMISSION_GRANTED
+        val contactsOk = ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CONTACTS) ==
+            PackageManager.PERMISSION_GRANTED
         val a11y = isAccessibilityEnabled(ctx) || JarvisAccessibilityService.instance != null
         app.stateBus.setAccessibilityConnected(a11y)
         _readiness.value = SystemReadiness(
             hasMicPermission = mic,
             hasNotificationPermission = notif,
+            hasPhonePermissions = callOk && contactsOk,
             accessibilityEnabled = a11y
         )
     }
@@ -122,6 +134,45 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             app.historyRepo.clearAll()
         }
+    }
+
+    fun saveAndVerifyApiKey(apiKey: String, modelId: String) {
+        val trimmed = apiKey.trim()
+        viewModelScope.launch {
+            app.prefsRepo.setCustomGeminiApiKey(trimmed)
+            app.prefsRepo.setCustomModelId(modelId)
+            if (trimmed.isEmpty()) {
+                _apiKeyStatus.value = true to "Cleared custom API key. Using Firebase AI Logic."
+                return@launch
+            }
+            _isVerifyingKey.value = true
+            _apiKeyStatus.value = null
+            val res = app.llmPlanner.verifyApiKey(trimmed, modelId)
+            _isVerifyingKey.value = false
+            _apiKeyStatus.value = res.fold(
+                onSuccess = { msg -> true to msg },
+                onFailure = { err -> false to (err.localizedMessage ?: "Verification failed") }
+            )
+        }
+    }
+
+    fun clearCustomApiKey() {
+        viewModelScope.launch {
+            app.prefsRepo.setCustomGeminiApiKey("")
+            _apiKeyStatus.value = true to "Custom API key removed."
+        }
+    }
+
+    fun updateCustomModelId(modelId: String) {
+        viewModelScope.launch { app.prefsRepo.setCustomModelId(modelId) }
+    }
+
+    fun updateOfflineFirstMode(enabled: Boolean) {
+        viewModelScope.launch { app.prefsRepo.setOfflineFirstMode(enabled) }
+    }
+
+    fun updateOfflineOnlyMode(enabled: Boolean) {
+        viewModelScope.launch { app.prefsRepo.setOfflineOnlyMode(enabled) }
     }
 
     fun updateWakeSensitivity(value: Float) {

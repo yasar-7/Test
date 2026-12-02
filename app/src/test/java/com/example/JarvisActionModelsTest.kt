@@ -19,6 +19,15 @@ class JarvisActionModelsTest {
         assertEquals(JarvisActionType.HOME, JarvisActionType.fromWire("home"))
         assertEquals(JarvisActionType.OPEN_APP, JarvisActionType.fromWire("open_app"))
         assertEquals(JarvisActionType.WAIT, JarvisActionType.fromWire("wait"))
+        assertEquals(JarvisActionType.CALL, JarvisActionType.fromWire("call"))
+        assertEquals(JarvisActionType.SEND_SMS, JarvisActionType.fromWire("send_sms"))
+        assertEquals(JarvisActionType.SEARCH_WEB, JarvisActionType.fromWire("search_web"))
+        assertEquals(JarvisActionType.FLASHLIGHT, JarvisActionType.fromWire("flashlight"))
+        assertEquals(JarvisActionType.VOLUME, JarvisActionType.fromWire("volume"))
+        assertEquals(JarvisActionType.MEDIA, JarvisActionType.fromWire("media"))
+        assertEquals(JarvisActionType.SET_ALARM, JarvisActionType.fromWire("set_alarm"))
+        assertEquals(JarvisActionType.SET_TIMER, JarvisActionType.fromWire("set_timer"))
+        assertEquals(JarvisActionType.OPEN_SETTINGS, JarvisActionType.fromWire("open_settings"))
     }
 
     @Test

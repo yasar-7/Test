@@ -283,6 +283,12 @@ class JarvisAccessibilityService : AccessibilityService() {
             JarvisActionType.TYPE -> performType(planned, snapshot)
 
             JarvisActionType.SCROLL -> performScroll(planned, snapshot)
+
+            else -> ActionExecutionResult(
+                planned,
+                false,
+                "Action ${planned.action.wireName} is handled by DeviceActionExecutor"
+            )
         }
     }
 
