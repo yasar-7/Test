@@ -6,6 +6,7 @@ import com.example.ai.JarvisActionType
 import com.example.ai.JarvisLlmPlanner
 import com.example.ai.ScreenSnapshot
 import com.example.data.prefs.AiProvider
+import com.example.data.repo.AppPackageRepository
 import com.example.voice.WakePhraseMatcher
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -67,7 +68,7 @@ class JarvisActionModelsTest {
     }
 
     @Test
-    fun llmPlanner_autoDetectsProvidersByKeyPrefix() {
+    fun llmPlanner_autoDetectsProvidersAndSortsFastestModels() {
         val planner = JarvisLlmPlanner()
         assertEquals(AiProvider.GEMINI, planner.resolveProvider(AiProvider.AUTO, "AIzaSyTestKey123", ""))
         assertEquals(AiProvider.GROQ, planner.resolveProvider(AiProvider.AUTO, "gsk_TestKey123", ""))
@@ -75,6 +76,31 @@ class JarvisActionModelsTest {
         assertEquals(AiProvider.ANTHROPIC, planner.resolveProvider(AiProvider.AUTO, "sk-ant-api03-TestKey", ""))
         assertEquals(AiProvider.OPENAI, planner.resolveProvider(AiProvider.AUTO, "sk-proj-TestKey", ""))
         assertEquals(AiProvider.CUSTOM, planner.resolveProvider(AiProvider.AUTO, "custom-key", "https://my.local.llm/v1"))
+
+        val sortedGemini = planner.sortModelsBestFastFirst(
+            AiProvider.GEMINI,
+            listOf("gemini-3.5-pro", "gemini-3.5-flash", "gemini-3.5-flash-lite")
+        )
+        assertEquals("gemini-3.5-flash-lite", sortedGemini.first())
+    }
+
+    @Test
+    fun llmPlanner_filtersAndPrioritizesGemini35FlashLiteFirst() {
+        val planner = JarvisLlmPlanner()
+        val sorted = planner.sortModelsBestFastFirst(
+            AiProvider.GEMINI,
+            listOf("gemini-3.5-pro", "gemini-3.5-flash", "gemini-3.5-flash-lite")
+        )
+        assertEquals("gemini-3.5-flash-lite", sorted.first())
+        assertTrue(sorted.none { it.contains("gemini-2.") })
+    }
+
+    @Test
+    fun appPackageRepository_autoDetectsBankingAndUpiApps() {
+        assertTrue(AppPackageRepository.isSensitiveFinanceOrBankingApp("com.phonepe.app", "PhonePe"))
+        assertTrue(AppPackageRepository.isSensitiveFinanceOrBankingApp("com.sbi.lotusintouch", "YONO SBI"))
+        assertTrue(AppPackageRepository.isSensitiveFinanceOrBankingApp("com.google.android.apps.nbu.paisa.user", "GPay"))
+        assertFalse(AppPackageRepository.isSensitiveFinanceOrBankingApp("com.google.android.youtube", "YouTube"))
     }
 
     @Test

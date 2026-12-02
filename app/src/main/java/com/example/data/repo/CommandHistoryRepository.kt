@@ -14,6 +14,10 @@ class CommandHistoryRepository(private val dao: CommandLogDao) {
         dao.trimOldLogs()
     }
 
+    suspend fun getRecentSnapshot(): List<CommandLogEntity> = withContext(Dispatchers.IO) {
+        dao.getRecentOnce()
+    }
+
     suspend fun clearAll() = withContext(Dispatchers.IO) {
         dao.clearAll()
     }

@@ -75,6 +75,7 @@ fun JarvisOrb(
         EnginePhase.LISTENING_COMMAND -> SapphirePulse
         EnginePhase.THINKING -> AmberWarning
         EnginePhase.EXECUTING -> EmeraldActive
+        EnginePhase.CONFIRMING -> AmberWarning
         EnginePhase.ERROR -> CoralError
     }
     val coreColor by animateColorAsState(targetColor, animationSpec = tween(350), label = "orbColor")

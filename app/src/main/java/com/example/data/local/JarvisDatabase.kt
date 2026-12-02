@@ -6,14 +6,20 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 
 @Database(
-    entities = [AppPackageEntity::class, CommandLogEntity::class, MemoryNoteEntity::class],
-    version = 2,
+    entities = [
+        AppPackageEntity::class,
+        CommandLogEntity::class,
+        MemoryNoteEntity::class,
+        ContactAliasEntity::class
+    ],
+    version = 3,
     exportSchema = false
 )
 abstract class JarvisDatabase : RoomDatabase() {
     abstract fun appPackageDao(): AppPackageDao
     abstract fun commandLogDao(): CommandLogDao
     abstract fun memoryNoteDao(): MemoryNoteDao
+    abstract fun contactAliasDao(): ContactAliasDao
 
     companion object {
         @Volatile

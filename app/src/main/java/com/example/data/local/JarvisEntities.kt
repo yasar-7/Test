@@ -8,7 +8,10 @@ data class AppPackageEntity(
     @PrimaryKey val packageName: String,
     val appLabel: String,
     val normalizedLabel: String,
-    val lastLaunchedAt: Long = 0L
+    val lastLaunchedAt: Long = 0L,
+    val isAllowed: Boolean = true,
+    val isSensitiveCategory: Boolean = false,
+    val isTrusted: Boolean = false
 )
 
 @Entity(tableName = "command_logs")
@@ -17,7 +20,11 @@ data class CommandLogEntity(
     val timestamp: Long = System.currentTimeMillis(),
     val commandText: String,
     val activePackage: String,
+    val filteredNodeTree: String = "",
+    val sentPromptJson: String = "",
     val actionsJson: String,
+    val stepResultsText: String = "",
+    val engineUsed: String = "",
     val spokenReply: String,
     val succeeded: Boolean,
     val durationMs: Long,
@@ -30,4 +37,15 @@ data class MemoryNoteEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     val content: String,
     val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "contact_aliases")
+data class ContactAliasEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val alias: String,
+    val normalizedAlias: String,
+    val displayName: String,
+    val phoneNumber: String,
+    val isTrusted: Boolean = false,
+    val updatedAt: Long = System.currentTimeMillis()
 )

@@ -1,10 +1,15 @@
 package com.example
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -18,11 +23,13 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.GraphicEq
-import androidx.compose.material.icons.outlined.Radar
+import androidx.compose.material.icons.outlined.Apps
+import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material.icons.rounded.GraphicEq
-import androidx.compose.material.icons.rounded.Radar
+import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -41,6 +48,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -54,9 +62,10 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.ai.configureAppCheck
 import com.example.ui.JarvisViewModel
+import com.example.ui.screens.ApiCornerScreen
+import com.example.ui.screens.AppsScreen
 import com.example.ui.screens.ConsoleScreen
-import com.example.ui.screens.InspectorScreen
-import com.example.ui.screens.SetupScreen
+import com.example.ui.screens.DebugSettingsScreen
 import com.example.ui.theme.ArcCyan
 import com.example.ui.theme.DeepSlate
 import com.example.ui.theme.JarvisTheme
@@ -71,28 +80,36 @@ private sealed class JarvisNavDestination(
     val unselectedIcon: ImageVector,
     val testTag: String
 ) {
-    data object Console : JarvisNavDestination(
-        route = "console",
-        labelRes = R.string.nav_console,
-        selectedIcon = Icons.Rounded.GraphicEq,
-        unselectedIcon = Icons.Outlined.GraphicEq,
-        testTag = "nav_console_tab"
+    data object Home : JarvisNavDestination(
+        route = "home",
+        labelRes = R.string.nav_home,
+        selectedIcon = Icons.Rounded.Home,
+        unselectedIcon = Icons.Outlined.Home,
+        testTag = "nav_home_tab"
     )
 
-    data object Inspector : JarvisNavDestination(
-        route = "inspector",
-        labelRes = R.string.nav_activity,
-        selectedIcon = Icons.Rounded.Radar,
-        unselectedIcon = Icons.Outlined.Radar,
-        testTag = "nav_inspector_tab"
+    data object Apps : JarvisNavDestination(
+        route = "apps",
+        labelRes = R.string.nav_apps,
+        selectedIcon = Icons.Rounded.Apps,
+        unselectedIcon = Icons.Outlined.Apps,
+        testTag = "nav_apps_tab"
     )
 
-    data object Setup : JarvisNavDestination(
-        route = "setup",
-        labelRes = R.string.nav_setup,
+    data object ApiCorner : JarvisNavDestination(
+        route = "api_corner",
+        labelRes = R.string.nav_api_corner,
+        selectedIcon = Icons.Rounded.Key,
+        unselectedIcon = Icons.Outlined.Key,
+        testTag = "nav_api_corner_tab"
+    )
+
+    data object DebugSettings : JarvisNavDestination(
+        route = "debug_settings",
+        labelRes = R.string.nav_debug_settings,
         selectedIcon = Icons.Rounded.Tune,
         unselectedIcon = Icons.Outlined.Tune,
-        testTag = "nav_setup_tab"
+        testTag = "nav_debug_tab"
     )
 }
 
@@ -120,21 +137,35 @@ private fun JarvisAppRoot(
     val lifecycleOwner = LocalLifecycleOwner.current
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
-    val currentRoute = backStackEntry?.destination?.route ?: JarvisNavDestination.Console.route
+    val currentRoute = backStackEntry?.destination?.route ?: JarvisNavDestination.Home.route
 
     val liveState by viewModel.liveState.collectAsStateWithLifecycle()
     val readiness by viewModel.readiness.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val cachedApps by viewModel.cachedApps.collectAsStateWithLifecycle()
     val commandLogs by viewModel.commandLogs.collectAsStateWithLifecycle()
+    val contactAliases by viewModel.contactAliases.collectAsStateWithLifecycle()
+    val apiKeys by viewModel.apiKeys.collectAsStateWithLifecycle()
+    val activeKeyId by viewModel.activeKeyId.collectAsStateWithLifecycle()
     val bannerMessage by viewModel.indexBanner.collectAsStateWithLifecycle()
     val apiKeyStatus by viewModel.apiKeyStatus.collectAsStateWithLifecycle()
     val isVerifyingKey by viewModel.isVerifyingKey.collectAsStateWithLifecycle()
+    val localLlmStatus by viewModel.localLlmStatus.collectAsStateWithLifecycle()
+    val installedLocalModels by viewModel.installedLocalModels.collectAsStateWithLifecycle()
+    val localLlmMessage by viewModel.localLlmMessage.collectAsStateWithLifecycle()
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) {
         viewModel.refreshReadiness()
+    }
+
+    val modelPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importLocalModelUri(uri)
+        }
     }
 
     val requestAllPermissions = {
@@ -155,10 +186,19 @@ private fun JarvisAppRoot(
         )
     }
 
+    val openOverlaySettings = {
+        context.startActivity(
+            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
+                data = Uri.parse("package:${context.packageName}")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        )
+    }
+
     val openWriteSettings = {
         context.startActivity(
             Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS).apply {
-                data = android.net.Uri.parse("package:${context.packageName}")
+                data = Uri.parse("package:${context.packageName}")
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         )
@@ -171,17 +211,45 @@ private fun JarvisAppRoot(
         )
     }
 
-    val openBatterySettings = {
-        context.startActivity(
-            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        )
+    val requestBatteryExemption = {
+        try {
+            context.startActivity(
+                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.parse("package:${context.packageName}")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+        } catch (_: Exception) {
+            context.startActivity(
+                Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }
+    }
+
+    val copyAllLogs = {
+        val report = viewModel.buildExportLogsText()
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("Jarvis Logs", report))
+        Toast.makeText(context, "Copied debug logs to clipboard", Toast.LENGTH_SHORT).show()
+    }
+
+    val exportAllLogs = {
+        val report = viewModel.buildExportLogsText()
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "Jarvis Debug Report")
+            putExtra(Intent.EXTRA_TEXT, report)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(Intent.createChooser(sendIntent, "Export Jarvis Logs"))
     }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.refreshReadiness()
+                viewModel.refreshInstalledLocalModels()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -189,9 +257,10 @@ private fun JarvisAppRoot(
     }
 
     val destinations = listOf(
-        JarvisNavDestination.Console,
-        JarvisNavDestination.Inspector,
-        JarvisNavDestination.Setup
+        JarvisNavDestination.Home,
+        JarvisNavDestination.Apps,
+        JarvisNavDestination.ApiCorner,
+        JarvisNavDestination.DebugSettings
     )
 
     val navigateTo: (String) -> Unit = { route ->
@@ -203,6 +272,9 @@ private fun JarvisAppRoot(
             restoreState = true
         }
     }
+
+    val activeKey = apiKeys.firstOrNull { it.id == activeKeyId && it.enabled }
+        ?: apiKeys.firstOrNull { it.enabled }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useRail = maxWidth >= 600.dp
@@ -224,7 +296,13 @@ private fun JarvisAppRoot(
                                         contentDescription = stringResource(dest.labelRes)
                                     )
                                 },
-                                label = { Text(stringResource(dest.labelRes)) },
+                                label = {
+                                    Text(
+                                        text = stringResource(dest.labelRes),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
                                 colors = NavigationBarItemDefaults.colors(
                                     selectedIconColor = ArcCyan,
                                     selectedTextColor = ArcCyan,
@@ -274,56 +352,95 @@ private fun JarvisAppRoot(
                 Box(modifier = Modifier.weight(1f).fillMaxSize()) {
                     NavHost(
                         navController = navController,
-                        startDestination = JarvisNavDestination.Console.route
+                        startDestination = JarvisNavDestination.Home.route
                     ) {
-                        composable(JarvisNavDestination.Console.route) {
+                        composable(JarvisNavDestination.Home.route) {
                             ConsoleScreen(
                                 liveState = liveState,
                                 readiness = readiness,
                                 settings = settings,
+                                activeKey = activeKey,
+                                localLlmStatus = localLlmStatus,
                                 cachedAppCount = cachedApps.size,
                                 onToggleWakeService = { viewModel.toggleWakeService() },
                                 onTriggerVoiceCommand = { viewModel.triggerVoiceCommand() },
+                                onStopCurrentTask = { viewModel.stopCurrentTask() },
                                 onSubmitTextCommand = { viewModel.submitTextCommand(it) },
                                 onSelectListeningMode = { viewModel.updateListeningMode(it) },
                                 onRequestPermissions = requestAllPermissions,
                                 onOpenAccessibilitySettings = openAccessibilitySettings,
-                                onOpenEngineSettings = { navigateTo(JarvisNavDestination.Setup.route) }
+                                onOpenOverlaySettings = openOverlaySettings,
+                                onRequestBatteryExemption = requestBatteryExemption,
+                                onDismissOnboarding = { viewModel.dismissOnboarding() },
+                                onOpenApiCorner = { navigateTo(JarvisNavDestination.ApiCorner.route) }
                             )
                         }
-                        composable(JarvisNavDestination.Inspector.route) {
-                            InspectorScreen(
-                                snapshot = liveState.latestSnapshot,
-                                commandLogs = commandLogs,
+                        composable(JarvisNavDestination.Apps.route) {
+                            AppsScreen(
                                 cachedApps = cachedApps,
-                                accessibilityEnabled = readiness.accessibilityEnabled,
+                                contactAliases = contactAliases,
                                 bannerMessage = bannerMessage,
-                                onCaptureScreenNow = { viewModel.captureScreenNow() },
                                 onRefreshAppIndex = { viewModel.refreshAppIndex() },
-                                onClearHistory = { viewModel.clearHistory() },
+                                onSetAppAllowed = { pkg, allow -> viewModel.setAppAllowed(pkg, allow) },
+                                onSetAppTrusted = { pkg, trust -> viewModel.setAppTrusted(pkg, trust) },
+                                onUpsertAlias = { alias, name, phone, trusted, existingId ->
+                                    viewModel.upsertContactAlias(alias, name, phone, trusted, existingId)
+                                },
+                                onSetAliasTrusted = { id, trust -> viewModel.setContactAliasTrusted(id, trust) },
+                                onDeleteAlias = { id -> viewModel.deleteContactAlias(id) },
                                 onDismissBanner = { viewModel.clearBanner() }
                             )
                         }
-                        composable(JarvisNavDestination.Setup.route) {
-                            SetupScreen(
+                        composable(JarvisNavDestination.ApiCorner.route) {
+                            ApiCornerScreen(
+                                apiKeys = apiKeys,
+                                activeKeyId = activeKeyId,
+                                settings = settings,
+                                apiKeyStatus = apiKeyStatus,
+                                isVerifyingKey = isVerifyingKey,
+                                localLlmStatus = localLlmStatus,
+                                localModelPresets = viewModel.localModelPresets,
+                                installedLocalModels = installedLocalModels,
+                                localLlmMessage = localLlmMessage,
+                                onSaveAndTestKey = { id, label, prov, key, url, prefModel ->
+                                    viewModel.saveAndTestApiKey(id, label, prov, key, url, prefModel)
+                                },
+                                onTestSavedKey = { viewModel.testSavedKey(it) },
+                                onRefreshModelsForKey = { viewModel.refreshModelsForKey(it) },
+                                onSelectActiveKey = { viewModel.selectActiveApiKey(it) },
+                                onSelectModelForKey = { id, m -> viewModel.selectModelForKey(id, m) },
+                                onToggleKeyEnabled = { id, enabled -> viewModel.toggleKeyEnabled(id, enabled) },
+                                onDeleteKey = { viewModel.deleteApiKey(it) },
+                                onDownloadPreset = { viewModel.downloadLocalModelPreset(it) },
+                                onPickLocalModelFile = {
+                                    modelPickerLauncher.launch(arrayOf("application/octet-stream", "*/*"))
+                                },
+                                onSelectLocalModelFile = { viewModel.selectLocalModelFile(it) },
+                                onUnloadLocalModel = { viewModel.unloadLocalModelNow() },
+                                onUseLocalLlmFallbackChange = { viewModel.updateUseLocalLlmFallback(it) }
+                            )
+                        }
+                        composable(JarvisNavDestination.DebugSettings.route) {
+                            DebugSettingsScreen(
+                                snapshot = liveState.latestSnapshot,
+                                commandLogs = commandLogs,
                                 readiness = readiness,
                                 settings = settings,
                                 cachedAppCount = cachedApps.size,
-                                apiKeyStatus = apiKeyStatus,
-                                isVerifyingKey = isVerifyingKey,
+                                onCaptureScreenNow = { viewModel.captureScreenNow() },
+                                onClearHistory = { viewModel.clearHistory() },
+                                onCopyAllLogs = copyAllLogs,
+                                onExportAllLogs = exportAllLogs,
                                 onRequestPermissions = requestAllPermissions,
                                 onOpenAccessibilitySettings = openAccessibilitySettings,
+                                onOpenOverlaySettings = openOverlaySettings,
+                                onRequestBatteryExemption = requestBatteryExemption,
                                 onOpenWriteSettings = openWriteSettings,
                                 onOpenDndSettings = openDndSettings,
-                                onOpenBatterySettings = openBatterySettings,
-                                onSelectListeningMode = { viewModel.updateListeningMode(it) },
-                                onSaveAndVerifyApiKey = { provider, key, model, baseUrl ->
-                                    viewModel.saveAndVerifyApiKey(provider, key, model, baseUrl)
-                                },
-                                onClearApiKey = { viewModel.clearCustomApiKey() },
-                                onProviderChange = { viewModel.updateAiProvider(it) },
                                 onOfflineFirstChange = { viewModel.updateOfflineFirstMode(it) },
                                 onOfflineOnlyChange = { viewModel.updateOfflineOnlyMode(it) },
+                                onConfirmSensitiveChange = { viewModel.updateConfirmSensitiveActions(it) },
+                                onSkipConfirmTrustedChange = { viewModel.updateSkipConfirmForTrusted(it) },
                                 onWakeSensitivityChange = { viewModel.updateWakeSensitivity(it) },
                                 onPreferOfflineSpeechChange = { viewModel.updatePreferOfflineSpeech(it) },
                                 onSpeakResponsesChange = { viewModel.updateSpeakResponses(it) },

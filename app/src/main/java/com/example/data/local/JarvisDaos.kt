@@ -8,7 +8,7 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface AppPackageDao {
-    @Query("SELECT * FROM app_package_cache ORDER BY lastLaunchedAt DESC, appLabel ASC")
+    @Query("SELECT * FROM app_package_cache ORDER BY isSensitiveCategory ASC, lastLaunchedAt DESC, appLabel ASC")
     fun observeAll(): Flow<List<AppPackageEntity>>
 
     @Query("SELECT * FROM app_package_cache")
@@ -20,14 +20,23 @@ interface AppPackageDao {
     @Query("UPDATE app_package_cache SET lastLaunchedAt = :timestamp WHERE packageName = :packageName")
     suspend fun markLaunched(packageName: String, timestamp: Long)
 
+    @Query("UPDATE app_package_cache SET isAllowed = :allowed WHERE packageName = :packageName")
+    suspend fun setAllowed(packageName: String, allowed: Boolean)
+
+    @Query("UPDATE app_package_cache SET isTrusted = :trusted WHERE packageName = :packageName")
+    suspend fun setTrusted(packageName: String, trusted: Boolean)
+
     @Query("DELETE FROM app_package_cache")
     suspend fun clearAll()
 }
 
 @Dao
 interface CommandLogDao {
-    @Query("SELECT * FROM command_logs ORDER BY timestamp DESC LIMIT 50")
+    @Query("SELECT * FROM command_logs ORDER BY timestamp DESC LIMIT 100")
     fun observeRecent(): Flow<List<CommandLogEntity>>
+
+    @Query("SELECT * FROM command_logs ORDER BY timestamp DESC LIMIT 100")
+    suspend fun getRecentOnce(): List<CommandLogEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(log: CommandLogEntity)
@@ -49,4 +58,22 @@ interface MemoryNoteDao {
 
     @Query("DELETE FROM memory_notes")
     suspend fun clearAll()
+}
+
+@Dao
+interface ContactAliasDao {
+    @Query("SELECT * FROM contact_aliases ORDER BY alias ASC")
+    fun observeAll(): Flow<List<ContactAliasEntity>>
+
+    @Query("SELECT * FROM contact_aliases")
+    suspend fun getAllOnce(): List<ContactAliasEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(alias: ContactAliasEntity)
+
+    @Query("UPDATE contact_aliases SET isTrusted = :trusted WHERE id = :id")
+    suspend fun setTrusted(id: Long, trusted: Boolean)
+
+    @Query("DELETE FROM contact_aliases WHERE id = :id")
+    suspend fun deleteById(id: Long)
 }

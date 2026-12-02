@@ -15,9 +15,10 @@ class AppPackageRepository(
     private val context: Context,
     private val dao: AppPackageDao
 ) {
-    // Lightweight in-memory lookup table: normalizedLabel -> packageName
     private val labelToPackage = ConcurrentHashMap<String, String>()
     private val packageToLabel = ConcurrentHashMap<String, String>()
+    private val packageAllowed = ConcurrentHashMap<String, Boolean>()
+    private val packageTrusted = ConcurrentHashMap<String, Boolean>()
 
     val cachedApps: Flow<List<AppPackageEntity>> = dao.observeAll()
 
@@ -46,22 +47,28 @@ class AppPackageRepository(
             pm.queryIntentActivities(launcherIntent, 0)
         }
 
-        val existingTimestamps = dao.getAllOnce().associate { it.packageName to it.lastLaunchedAt }
+        val existingMap = dao.getAllOnce().associateBy { it.packageName }
         val entities = resolveInfos
             .mapNotNull { info ->
                 val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
                 if (pkg == context.packageName) return@mapNotNull null
                 val label = info.loadLabel(pm)?.toString()?.trim().orEmpty()
                 if (label.isEmpty()) return@mapNotNull null
+
+                val prev = existingMap[pkg]
+                val sensitive = isSensitiveFinanceOrBankingApp(pkg, label)
                 AppPackageEntity(
                     packageName = pkg,
                     appLabel = label,
                     normalizedLabel = normalize(label),
-                    lastLaunchedAt = existingTimestamps[pkg] ?: 0L
+                    lastLaunchedAt = prev?.lastLaunchedAt ?: 0L,
+                    isAllowed = prev?.isAllowed ?: !sensitive,
+                    isSensitiveCategory = sensitive,
+                    isTrusted = prev?.isTrusted ?: false
                 )
             }
             .distinctBy { it.packageName }
-            .sortedBy { it.appLabel.lowercase() }
+            .sortedWith(compareBy<AppPackageEntity> { !it.isSensitiveCategory }.thenBy { it.appLabel.lowercase() })
 
         dao.clearAll()
         dao.upsertAll(entities)
@@ -72,10 +79,41 @@ class AppPackageRepository(
     private fun populateMemoryCache(items: List<AppPackageEntity>) {
         labelToPackage.clear()
         packageToLabel.clear()
+        packageAllowed.clear()
+        packageTrusted.clear()
         items.forEach { entity ->
             labelToPackage[entity.normalizedLabel] = entity.packageName
             packageToLabel[entity.packageName] = entity.appLabel
+            packageAllowed[entity.packageName] = entity.isAllowed
+            packageTrusted[entity.packageName] = entity.isTrusted
         }
+    }
+
+    /**
+     * Synchronous check used inside JarvisAccessibilityService before reading ANY node tree or screenshot.
+     * Unindexed finance/banking/UPI packages are also blocked immediately as a safeguard.
+     */
+    fun isPackageAllowed(packageName: String): Boolean {
+        if (packageName.isBlank() || packageName == "unknown" || packageName == context.packageName) {
+            return true
+        }
+        val cached = packageAllowed[packageName]
+        if (cached != null) return cached
+        return !isSensitiveFinanceOrBankingApp(packageName, packageToLabel[packageName].orEmpty())
+    }
+
+    fun isPackageTrusted(packageName: String): Boolean {
+        return packageTrusted[packageName] == true
+    }
+
+    suspend fun setAppAllowed(packageName: String, allowed: Boolean) = withContext(Dispatchers.IO) {
+        packageAllowed[packageName] = allowed
+        dao.setAllowed(packageName, allowed)
+    }
+
+    suspend fun setAppTrusted(packageName: String, trusted: Boolean) = withContext(Dispatchers.IO) {
+        packageTrusted[packageName] = trusted
+        dao.setTrusted(packageName, trusted)
     }
 
     suspend fun findBestPackage(query: String): Pair<String, String>? {
@@ -85,7 +123,6 @@ class AppPackageRepository(
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return null
 
-        // Direct package name match
         if (packageToLabel.containsKey(trimmed)) {
             return trimmed to (packageToLabel[trimmed] ?: trimmed)
         }
@@ -93,12 +130,10 @@ class AppPackageRepository(
         val normQuery = normalize(trimmed)
         if (normQuery.isEmpty()) return null
 
-        // 1. Exact normalized match
         labelToPackage[normQuery]?.let { pkg ->
             return pkg to (packageToLabel[pkg] ?: trimmed)
         }
 
-        // 2. Prefix or substring match
         val candidates = labelToPackage.entries
         val startsWith = candidates.firstOrNull { it.key.startsWith(normQuery) }
             ?: candidates.firstOrNull { normQuery.startsWith(it.key) }
@@ -111,7 +146,6 @@ class AppPackageRepository(
             return contains.value to (packageToLabel[contains.value] ?: trimmed)
         }
 
-        // 3. Fallback fuzzy edit-distance match for short app names
         var bestEntry: Map.Entry<String, String>? = null
         var bestScore = Int.MAX_VALUE
         for (entry in candidates) {
@@ -128,6 +162,11 @@ class AppPackageRepository(
         val match = findBestPackage(query)
             ?: return false to "Could not find installed app matching \"$query\""
         val (pkg, label) = match
+
+        if (!isPackageAllowed(pkg)) {
+            return false to "$label is blocked in Apps Access Manager (protected banking/payment app)."
+        }
+
         val launchIntent = context.packageManager.getLaunchIntentForPackage(pkg)
             ?: return false to "$label ($pkg) has no launchable activity"
 
@@ -143,8 +182,11 @@ class AppPackageRepository(
         }
     }
 
-    fun getTopAppHints(limit: Int = 24): String {
-        return packageToLabel.values.take(limit).joinToString(", ")
+    fun getTopAppHints(limit: Int = 40): String {
+        return packageToLabel.entries
+            .filter { packageAllowed[it.key] != false }
+            .take(limit)
+            .joinToString(", ") { it.value }
     }
 
     private fun normalize(text: String): String {
@@ -166,5 +208,25 @@ class AppPackageRepository(
             curr.copyInto(prev)
         }
         return prev[b.length]
+    }
+
+    companion object {
+        private val SENSITIVE_KEYWORDS = listOf(
+            "bank", "banking", "upi", "gpay", "paisa", "phonepe", "paytm", "bhim",
+            "cred", "paypal", "venmo", "stripe", "razorpay", "yono", "hdfc", "icici",
+            "sbi", "axis", "kotak", "indusind", "canara", "bobworld", "idfc", "yesbank",
+            "wallet", "cashapp", "zelle", "revolut", "wise", "binance", "coinbase",
+            "metamask", "trustwallet", "mobikwik", "freecharge", "bharatpe", "jupiter",
+            "groww", "zerodha", "kite", "upstox", "angelone", "amazonpay", "slice",
+            "lazypay", "simpl", "authenticator", "bitwarden", "1password", "lastpass"
+        )
+
+        fun isSensitiveFinanceOrBankingApp(packageName: String, label: String): Boolean {
+            val hay = "${packageName.lowercase()} ${label.lowercase()}"
+            return SENSITIVE_KEYWORDS.any { kw ->
+                Regex("(^|[^a-z0-9])${Regex.escape(kw)}([^a-z0-9]|$)").containsMatchIn(hay) ||
+                    packageName.lowercase().contains(kw)
+            }
+        }
     }
 }

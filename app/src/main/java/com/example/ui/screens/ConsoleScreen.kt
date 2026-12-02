@@ -25,11 +25,13 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.BatterySaver
 import androidx.compose.material.icons.rounded.Bolt
-import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Hearing
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -42,6 +44,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -57,12 +60,17 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.ai.LocalLlmStatus
+import com.example.ai.TaskStepEntry
+import com.example.data.prefs.ApiKeyEntry
 import com.example.data.prefs.JarvisSettings
 import com.example.data.prefs.ListeningMode
 import com.example.state.EnginePhase
@@ -85,27 +93,31 @@ fun ConsoleScreen(
     liveState: JarvisLiveState,
     readiness: SystemReadiness,
     settings: JarvisSettings,
+    activeKey: ApiKeyEntry?,
+    localLlmStatus: LocalLlmStatus,
     cachedAppCount: Int,
     onToggleWakeService: () -> Unit,
     onTriggerVoiceCommand: () -> Unit,
+    onStopCurrentTask: () -> Unit,
     onSubmitTextCommand: (String) -> Unit,
     onSelectListeningMode: (ListeningMode) -> Unit,
     onRequestPermissions: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
-    onOpenEngineSettings: () -> Unit,
+    onOpenOverlaySettings: () -> Unit,
+    onRequestBatteryExemption: () -> Unit,
+    onDismissOnboarding: () -> Unit,
+    onOpenApiCorner: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var quickCommand by rememberSaveable { mutableStateOf("") }
     val keyboard = LocalSoftwareKeyboardController.current
+    val clipboard = LocalClipboardManager.current
 
+    val activeModelText = activeKey?.selectedModel?.ifBlank { activeKey.provider.defaultModel }
     val engineSubtitle = when {
-        settings.offlineOnlyMode -> "${settings.listeningMode.title} Mode • Offline Engine • $cachedAppCount apps"
-        settings.customGeminiApiKey.isNotBlank() -> {
-            val providerName = settings.aiProvider.label
-            val modelText = settings.customModelId.ifBlank { settings.aiProvider.defaultModel }
-            "${settings.listeningMode.title} Mode • $providerName ($modelText)"
-        }
-        else -> "${settings.listeningMode.title} Mode • Offline + Firebase AI • $cachedAppCount apps"
+        settings.offlineOnlyMode -> "${settings.listeningMode.title} Mode • 100% Offline • $cachedAppCount apps"
+        activeKey != null -> "${settings.listeningMode.title} Mode • ${activeKey.provider.label} ($activeModelText)"
+        else -> "${settings.listeningMode.title} Mode • Offline / LiteRT-LM • $cachedAppCount apps"
     }
 
     Box(
@@ -147,7 +159,22 @@ fun ConsoleScreen(
                 )
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Permission Onboarding Card
+            AnimatedVisibility(visible = !readiness.coreOnboardingComplete && !settings.onboardingDismissed) {
+                Column {
+                    OnboardingChecklistCard(
+                        readiness = readiness,
+                        onRequestPermissions = onRequestPermissions,
+                        onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+                        onOpenOverlaySettings = onOpenOverlaySettings,
+                        onRequestBatteryExemption = onRequestBatteryExemption,
+                        onDismiss = onDismissOnboarding
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                }
+            }
 
             // Listening Mode Quick Selector (Eco / Balanced / Pro)
             ListeningModeSelectorRow(
@@ -165,43 +192,43 @@ fun ConsoleScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 ReadinessChip(
-                    label = if (readiness.hasMicPermission) "Mic Ready" else "Grant Mic",
+                    label = if (readiness.hasMicPermission) "Mic On" else "Grant Mic",
                     ok = readiness.hasMicPermission,
                     icon = Icons.Rounded.Mic,
                     tag = "readiness_mic_chip",
                     onClick = onRequestPermissions
                 )
                 ReadinessChip(
-                    label = if (readiness.hasPhonePermissions) "Calls Ready" else "Grant Calls",
-                    ok = readiness.hasPhonePermissions,
-                    icon = Icons.Rounded.Call,
-                    tag = "readiness_calls_chip",
-                    onClick = onRequestPermissions
-                )
-                ReadinessChip(
-                    label = if (settings.customGeminiApiKey.isNotBlank()) "${settings.aiProvider.label} Key" else "Add API Key",
-                    ok = settings.customGeminiApiKey.isNotBlank(),
-                    icon = Icons.Rounded.Key,
-                    tag = "readiness_apikey_chip",
-                    onClick = onOpenEngineSettings
-                )
-                ReadinessChip(
-                    label = if (readiness.accessibilityEnabled) "Screen Control On" else "Enable Accessibility",
+                    label = if (readiness.accessibilityEnabled) "Screen Ctrl On" else "Accessibility",
                     ok = readiness.accessibilityEnabled,
                     icon = Icons.Rounded.AccessibilityNew,
                     tag = "readiness_accessibility_chip",
                     onClick = onOpenAccessibilitySettings
                 )
                 ReadinessChip(
-                    label = if (readiness.hasNotificationPermission) "Alerts On" else "Grant Alerts",
-                    ok = readiness.hasNotificationPermission,
-                    icon = Icons.Rounded.NotificationsActive,
-                    tag = "readiness_notification_chip",
-                    onClick = onRequestPermissions
+                    label = if (readiness.hasOverlayPermission) "Overlay On" else "Grant Overlay",
+                    ok = readiness.hasOverlayPermission,
+                    icon = Icons.Rounded.Layers,
+                    tag = "readiness_overlay_chip",
+                    onClick = onOpenOverlaySettings
+                )
+                ReadinessChip(
+                    label = if (readiness.isBatteryOptimizationIgnored) "Unrestricted" else "Battery Exempt",
+                    ok = readiness.isBatteryOptimizationIgnored,
+                    icon = Icons.Rounded.BatterySaver,
+                    tag = "readiness_battery_chip",
+                    onClick = onRequestBatteryExemption
+                )
+                ReadinessChip(
+                    label = if (activeKey != null) "${activeKey.provider.label} Key" else "Add API Key",
+                    ok = activeKey != null,
+                    icon = Icons.Rounded.Key,
+                    tag = "readiness_apikey_chip",
+                    onClick = onOpenApiCorner
                 )
             }
 
-            Spacer(modifier = Modifier.height(18.dp))
+            Spacer(modifier = Modifier.height(16.dp))
 
             // Central Voice Core Orb
             JarvisOrb(
@@ -219,15 +246,51 @@ fun ConsoleScreen(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            Text(
-                text = liveState.statusDetail,
-                style = MaterialTheme.typography.titleMedium,
-                color = if (liveState.phase == EnginePhase.ERROR) CoralError else ArcCyan,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                if (liveState.phase == EnginePhase.THINKING) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        color = ArcCyan,
+                        strokeWidth = 2.dp
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                }
+                Text(
+                    text = liveState.statusDetail,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = if (liveState.phase == EnginePhase.ERROR) CoralError else ArcCyan,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            // Visible Stop Button whenever a multi-step task or voice session is running
+            AnimatedVisibility(visible = liveState.isTaskRunning) {
+                Column {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Button(
+                        onClick = onStopCurrentTask,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = CoralError,
+                            contentColor = VoidObsidian
+                        ),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp)
+                            .testTag("stop_task_button")
+                    ) {
+                        Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(22.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("STOP TASK (OR SAY \"STOP\")", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
 
             // Primary Controls
             Row(
@@ -295,7 +358,7 @@ fun ConsoleScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
             // Quick Text Command Bar
             OutlinedTextField(
@@ -303,7 +366,7 @@ fun ConsoleScreen(
                 onValueChange = { quickCommand = it },
                 placeholder = {
                     Text(
-                        text = "Try \"Open YouTube\", \"Call Mom\", \"Flashlight on\"",
+                        text = "Try \"Open YouTube\", \"Message Dad\", \"Flashlight on\"",
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextMuted
                     )
@@ -369,11 +432,11 @@ fun ConsoleScreen(
             ) {
                 listOf(
                     "Open YouTube",
+                    "Message Dad",
+                    "Call Amma",
                     "Flashlight on",
                     "Battery level",
-                    "Open Settings",
                     "Volume up",
-                    "Scroll down",
                     "What is on my screen?"
                 ).forEachIndexed { idx, prompt ->
                     AssistChip(
@@ -389,16 +452,153 @@ fun ConsoleScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(18.dp))
+            if (activeKey == null || settings.useLocalLlmFallback) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = when (localLlmStatus) {
+                        is LocalLlmStatus.Ready -> "Local LLM (${localLlmStatus.modelName}) loaded • Unloads after 60s idle. Small model is less accurate than cloud API for complex screen tasks."
+                        is LocalLlmStatus.Generating -> "Local LLM (${localLlmStatus.modelName}) generating..."
+                        is LocalLlmStatus.Loading -> "Loading local LLM (${localLlmStatus.modelName})..."
+                        else -> "Offline fallback active. Note: small local model is less accurate than cloud APIs for complex multi-step UI tasks."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextMuted,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
 
-            // Live Execution Telemetry Card
+            // Readable Error Box with Copy Button
+            if (liveState.lastError != null) {
+                Spacer(modifier = Modifier.height(14.dp))
+                ReadableErrorBox(
+                    errorText = liveState.lastError,
+                    onCopy = { clipboard.setText(AnnotatedString(liveState.lastError)) }
+                )
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Per-Task Step Log + Telemetry
             AnimatedVisibility(
-                visible = liveState.lastCommand.isNotBlank() || liveState.lastError != null
+                visible = liveState.lastCommand.isNotBlank() || liveState.taskSteps.isNotEmpty()
             ) {
                 ExecutionTelemetryCard(liveState = liveState)
             }
 
             Spacer(modifier = Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+private fun OnboardingChecklistCard(
+    readiness: SystemReadiness,
+    onRequestPermissions: () -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
+    onOpenOverlaySettings: () -> Unit,
+    onRequestBatteryExemption: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = PanelSurface),
+        border = BorderStroke(1.dp, ArcCyan.copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "JARVIS PERMISSION ONBOARDING",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = ArcCyan
+                )
+                IconButton(onClick = onDismiss, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Dismiss onboarding", tint = TextMuted)
+                }
+            }
+            OnboardingStepRow("Microphone & Calls & Notifications", readiness.hasMicPermission && readiness.hasNotificationPermission, "Grant", onRequestPermissions)
+            OnboardingStepRow("Screen Control (Accessibility Service)", readiness.accessibilityEnabled, "Enable", onOpenAccessibilitySettings)
+            OnboardingStepRow("Display Over Apps (Overlay)", readiness.hasOverlayPermission, "Allow", onOpenOverlaySettings)
+            OnboardingStepRow("Unrestricted Battery (Screen-Off Wake)", readiness.isBatteryOptimizationIgnored, "Exempt", onRequestBatteryExemption)
+        }
+    }
+}
+
+@Composable
+private fun OnboardingStepRow(
+    label: String,
+    done: Boolean,
+    actionLabel: String,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = if (done) Icons.Rounded.CheckCircle else Icons.Rounded.NotificationsActive,
+                contentDescription = null,
+                tint = if (done) EmeraldActive else AmberWarning,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (done) TextSecondary else MaterialTheme.colorScheme.onSurface
+            )
+        }
+        if (!done) {
+            FilledTonalButton(
+                onClick = onClick,
+                colors = ButtonDefaults.filledTonalButtonColors(containerColor = PanelElevated, contentColor = ArcCyan),
+                modifier = Modifier.height(36.dp)
+            ) {
+                Text(actionLabel, style = MaterialTheme.typography.labelMedium)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReadableErrorBox(
+    errorText: String,
+    onCopy: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = CoralError.copy(alpha = 0.12f)),
+        border = BorderStroke(1.dp, CoralError.copy(alpha = 0.55f)),
+        modifier = Modifier.fillMaxWidth().testTag("home_error_box")
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = CoralError, modifier = Modifier.size(18.dp))
+                    Text("LAST ERROR", style = MaterialTheme.typography.labelMedium, color = CoralError)
+                }
+                IconButton(onClick = onCopy, modifier = Modifier.size(40.dp).testTag("copy_home_error_button")) {
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy error", tint = CoralError, modifier = Modifier.size(18.dp))
+                }
+            }
+            Text(
+                text = errorText,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
         }
     }
 }
@@ -546,12 +746,12 @@ private fun ExecutionTelemetryCard(liveState: JarvisLiveState) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = liveState.lastEngineUsed.ifBlank { "PIPELINE" }.uppercase(),
+                    text = liveState.lastEngineUsed.ifBlank { "TASK STEPS" }.uppercase(),
                     style = MaterialTheme.typography.labelMedium,
                     color = ArcCyan
                 )
                 Text(
-                    text = if (liveState.usedScreenshotFallback) "EMPTY-TREE SCREENSHOT" else "FAST EXECUTION",
+                    text = if (liveState.usedScreenshotFallback) "EMPTY-TREE SCREENSHOT" else "${liveState.taskSteps.size} STEPS",
                     style = MaterialTheme.typography.labelSmall,
                     color = if (liveState.usedScreenshotFallback) AmberWarning else EmeraldActive
                 )
@@ -567,7 +767,7 @@ private fun ExecutionTelemetryCard(liveState: JarvisLiveState) {
             }
 
             if (liveState.lastSpokenReply.isNotBlank()) {
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = liveState.lastSpokenReply,
                     style = MaterialTheme.typography.bodyMedium,
@@ -575,60 +775,26 @@ private fun ExecutionTelemetryCard(liveState: JarvisLiveState) {
                 )
             }
 
-            if (liveState.lastError != null) {
-                Spacer(modifier = Modifier.height(8.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.WarningAmber,
-                        contentDescription = null,
-                        tint = CoralError,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = liveState.lastError,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = CoralError
-                    )
-                }
-            }
-
-            if (liveState.lastExecutions.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(12.dp))
-                liveState.lastExecutions.forEach { res ->
+            if (liveState.taskSteps.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                liveState.taskSteps.forEach { step: TaskStepEntry ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                            .padding(vertical = 3.dp),
+                        verticalAlignment = Alignment.Top,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Icon(
-                            imageVector = if (res.success) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+                            imageVector = if (step.succeeded) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
                             contentDescription = null,
-                            tint = if (res.success) EmeraldActive else CoralError,
-                            modifier = Modifier.size(16.dp)
+                            tint = if (step.succeeded) EmeraldActive else CoralError,
+                            modifier = Modifier.size(16.dp).padding(top = 2.dp)
                         )
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = PanelElevated
-                        ) {
-                            Text(
-                                text = res.action.action.wireName.uppercase(),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = ArcCyan,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
-                        }
                         Text(
-                            text = res.detail,
+                            text = "S${step.stepNumber} [${step.engine}]: ${step.summary}",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
+                            color = MaterialTheme.colorScheme.onSurface
                         )
                     }
                 }

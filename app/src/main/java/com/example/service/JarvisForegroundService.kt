@@ -1,5 +1,6 @@
 package com.example.service
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -11,6 +12,8 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.example.JarvisApplication
 import com.example.MainActivity
@@ -18,11 +21,15 @@ import com.example.R
 import com.example.data.prefs.ListeningMode
 import com.example.voice.SpeechCommandListener
 import com.example.voice.WakeWordEngine
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+
+private const val TAG = "JarvisForegroundService"
 
 class JarvisForegroundService : Service() {
 
@@ -48,8 +55,15 @@ class JarvisForegroundService : Service() {
         }
     }
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e(TAG, "Unhandled coroutine exception in JarvisForegroundService", throwable)
+    }
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + exceptionHandler)
     private var wakeEngine: WakeWordEngine? = null
+    private var settingsCollectorJob: Job? = null
+
+    @Volatile
+    private var userRequestedStop = false
 
     @Volatile
     private var currentMode = ListeningMode.BALANCED
@@ -68,30 +82,67 @@ class JarvisForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_STOP -> {
-                stopWakeEngine()
-                releasePersistentWakeLock()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-                return START_NOT_STICKY
-            }
-
-            ACTION_TRIGGER_COMMAND -> {
-                ensureForegroundStarted()
-                serviceScope.launch {
-                    withTimedWakeLock {
-                        (application as JarvisApplication).commandCoordinator.handleManualVoiceCommand()
-                    }
+        return try {
+            when (intent?.action) {
+                ACTION_STOP -> {
+                    userRequestedStop = true
+                    stopWakeEngine()
+                    releasePersistentWakeLock()
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    START_NOT_STICKY
                 }
-                return START_STICKY
-            }
 
-            else -> {
-                ensureForegroundStarted()
-                startWakeEngine()
-                return START_STICKY
+                ACTION_TRIGGER_COMMAND -> {
+                    userRequestedStop = false
+                    ensureForegroundStarted()
+                    serviceScope.launch {
+                        try {
+                            withTimedWakeLock {
+                                (application as JarvisApplication).commandCoordinator.handleManualVoiceCommand()
+                            }
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Manual voice trigger failed", e)
+                        }
+                    }
+                    START_STICKY
+                }
+
+                else -> {
+                    userRequestedStop = false
+                    ensureForegroundStarted()
+                    startWakeEngine()
+                    START_STICKY
+                }
             }
+        } catch (e: Exception) {
+            Log.e(TAG, "onStartCommand error", e)
+            START_STICKY
+        }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        if (!userRequestedStop) {
+            scheduleRestartOnTaskRemoved()
+        }
+    }
+
+    private fun scheduleRestartOnTaskRemoved() {
+        try {
+            val restartIntent = Intent(applicationContext, JarvisForegroundService::class.java).apply {
+                action = ACTION_START
+            }
+            val pending = PendingIntent.getForegroundService(
+                applicationContext,
+                99,
+                restartIntent,
+                PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+            am?.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + 1200L, pending)
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not schedule service restart", e)
         }
     }
 
@@ -112,26 +163,31 @@ class JarvisForegroundService : Service() {
         val app = application as JarvisApplication
         app.stateBus.setServiceRunning(true)
 
-        serviceScope.launch {
-            app.prefsRepo.settings.collect { settings ->
-                currentMode = settings.listeningMode
-                currentSensitivity = settings.wakeSensitivity
-                currentPreferOffline = settings.preferOfflineSpeech
+        if (settingsCollectorJob?.isActive != true) {
+            settingsCollectorJob = serviceScope.launch {
+                try {
+                    app.prefsRepo.settings.collect { settings ->
+                        currentMode = settings.listeningMode
+                        currentSensitivity = settings.wakeSensitivity
+                        currentPreferOffline = settings.preferOfflineSpeech
 
-                // Hold partial WakeLock in Balanced/Pro modes so screen-off listening stays sharp
-                if (settings.listeningMode == ListeningMode.BALANCED ||
-                    settings.listeningMode == ListeningMode.PRO
-                ) {
-                    acquirePersistentWakeLock()
-                } else {
-                    releasePersistentWakeLock()
+                        if (settings.listeningMode == ListeningMode.BALANCED ||
+                            settings.listeningMode == ListeningMode.PRO
+                        ) {
+                            acquirePersistentWakeLock()
+                        } else {
+                            releasePersistentWakeLock()
+                        }
+
+                        val nm = getSystemService(NotificationManager::class.java)
+                        nm?.notify(
+                            NOTIFICATION_ID,
+                            buildNotification("${settings.listeningMode.title} Mode • Listening for \"Hey Jarvis\"")
+                        )
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Settings collector failed", e)
                 }
-
-                val nm = getSystemService(NotificationManager::class.java)
-                nm?.notify(
-                    NOTIFICATION_ID,
-                    buildNotification("${settings.listeningMode.title} Mode • Listening for \"Hey Jarvis\"")
-                )
             }
         }
 
@@ -145,8 +201,12 @@ class JarvisForegroundService : Service() {
                 sensitivityProvider = { currentSensitivity },
                 preferOfflineProvider = { currentPreferOffline },
                 onWakeDetected = { trailingCmd ->
-                    withTimedWakeLock {
-                        app.commandCoordinator.handleWakeAndListen(trailingCmd)
+                    try {
+                        withTimedWakeLock {
+                            app.commandCoordinator.handleWakeAndListen(trailingCmd)
+                        }
+                    } catch (e: Exception) {
+                        Log.e(TAG, "onWakeDetected execution failed", e)
                     }
                 }
             )
@@ -157,21 +217,28 @@ class JarvisForegroundService : Service() {
 
     private fun stopWakeEngine() {
         val app = application as? JarvisApplication
+        settingsCollectorJob?.cancel()
+        settingsCollectorJob = null
         wakeEngine?.stop()
         wakeEngine = null
         app?.commandCoordinator?.attachWakeEngine(null)
+        app?.ttsManager?.shutdown()
         app?.stateBus?.setServiceRunning(false)
     }
 
     private fun acquirePersistentWakeLock() {
-        if (persistentWakeLock?.isHeld == true) return
-        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-        persistentWakeLock = pm.newWakeLock(
-            PowerManager.PARTIAL_WAKE_LOCK,
-            "Jarvis::ScreenOffListeningLock"
-        ).apply {
-            setReferenceCounted(false)
-            acquire(8 * 60 * 60 * 1000L) // Up to 8h cap while user keeps service running
+        try {
+            if (persistentWakeLock?.isHeld == true) return
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            persistentWakeLock = pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "Jarvis::ScreenOffListeningLock"
+            ).apply {
+                setReferenceCounted(false)
+                acquire(8 * 60 * 60 * 1000L)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "WakeLock acquire failed", e)
         }
     }
 
@@ -193,11 +260,14 @@ class JarvisForegroundService : Service() {
             "Jarvis::WakeCommandLock"
         )
         try {
-            wakeLock?.acquire(30_000L)
+            wakeLock?.acquire(120_000L)
             block()
         } finally {
-            if (wakeLock?.isHeld == true) {
-                wakeLock.release()
+            try {
+                if (wakeLock?.isHeld == true) {
+                    wakeLock.release()
+                }
+            } catch (_: Exception) {
             }
         }
     }

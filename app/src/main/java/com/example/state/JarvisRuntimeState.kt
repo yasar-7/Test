@@ -2,6 +2,7 @@ package com.example.state
 
 import com.example.ai.ActionExecutionResult
 import com.example.ai.ScreenSnapshot
+import com.example.ai.TaskStepEntry
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -12,8 +13,9 @@ enum class EnginePhase(val label: String) {
     WAKE_LISTENING("Listening for \"Hey Jarvis\""),
     GREETING("Speaking \"I hear you, boss\""),
     LISTENING_COMMAND("Listening for command..."),
-    THINKING("Planning..."),
+    THINKING("Thinking..."),
     EXECUTING("Executing actions..."),
+    CONFIRMING("Waiting for voice confirmation..."),
     ERROR("Attention needed")
 }
 
@@ -21,12 +23,16 @@ data class JarvisLiveState(
     val phase: EnginePhase = EnginePhase.STANDBY,
     val serviceRunning: Boolean = false,
     val accessibilityConnected: Boolean = false,
+    val isTaskRunning: Boolean = false,
     val micAudioLevel: Float = 0f,
     val lastCommand: String = "",
     val lastSpokenReply: String = "",
     val lastRawJson: String = "",
+    val lastSentPromptJson: String = "",
+    val lastFilteredNodeTree: String = "",
     val lastEngineUsed: String = "",
     val lastExecutions: List<ActionExecutionResult> = emptyList(),
+    val taskSteps: List<TaskStepEntry> = emptyList(),
     val latestSnapshot: ScreenSnapshot? = null,
     val usedScreenshotFallback: Boolean = false,
     val lastError: String? = null,
@@ -46,7 +52,7 @@ class JarvisStateBus {
             it.copy(
                 phase = phase,
                 statusDetail = detail,
-                lastError = if (phase == EnginePhase.ERROR) detail else null
+                lastError = if (phase == EnginePhase.ERROR) detail else it.lastError
             )
         }
     }
@@ -71,6 +77,11 @@ class JarvisStateBus {
     }
 
     fun updateSnapshot(snapshot: ScreenSnapshot) {
-        _state.update { it.copy(latestSnapshot = snapshot) }
+        _state.update {
+            it.copy(
+                latestSnapshot = snapshot,
+                lastFilteredNodeTree = snapshot.toCompactPrompt()
+            )
+        }
     }
 }

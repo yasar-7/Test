@@ -11,7 +11,6 @@ import android.media.AudioManager
 import android.net.Uri
 import android.os.BatteryManager
 import android.provider.AlarmClock
-import android.provider.ContactsContract
 import android.provider.MediaStore
 import android.provider.Settings
 import android.view.KeyEvent
@@ -22,6 +21,9 @@ import com.example.ai.JarvisPlannedAction
 import com.example.data.local.MemoryNoteDao
 import com.example.data.local.MemoryNoteEntity
 import com.example.data.repo.AppPackageRepository
+import com.example.data.repo.ContactMatch
+import com.example.data.repo.ContactRepository
+import com.example.data.repo.ContactResolution
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.net.URLEncoder
@@ -32,6 +34,7 @@ import java.util.Locale
 class DeviceActionExecutor(
     private val context: Context,
     private val appRepo: AppPackageRepository,
+    private val contactRepo: ContactRepository,
     private val memoryDao: MemoryNoteDao
 ) {
     @Volatile
@@ -59,50 +62,66 @@ class DeviceActionExecutor(
         else -> false
     }
 
-    suspend fun execute(action: JarvisPlannedAction): ActionExecutionResult {
-        return when (action.action) {
-            JarvisActionType.OPEN_APP -> {
-                val query = action.target.ifBlank { action.text }
-                val (ok, msg) = appRepo.launchApp(query)
-                ActionExecutionResult(action, ok, msg)
-            }
+    suspend fun execute(
+        action: JarvisPlannedAction,
+        resolvedContact: ContactMatch? = null
+    ): ActionExecutionResult {
+        return try {
+            when (action.action) {
+                JarvisActionType.OPEN_APP -> {
+                    val query = action.target.ifBlank { action.text }
+                    val (ok, msg) = appRepo.launchApp(query)
+                    ActionExecutionResult(action, ok, msg)
+                }
 
-            JarvisActionType.CALL -> placeCall(action)
-            JarvisActionType.SEND_SMS -> sendSms(action)
-            JarvisActionType.SEND_WHATSAPP -> sendWhatsApp(action)
-            JarvisActionType.SEARCH_WEB -> searchWebOrYouTube(action)
-            JarvisActionType.NAVIGATE_MAPS -> navigateMaps(action)
-            JarvisActionType.OPEN_CAMERA -> openCamera(action)
-            JarvisActionType.FLASHLIGHT -> toggleFlashlight(action)
-            JarvisActionType.VOLUME -> adjustVolume(action)
-            JarvisActionType.BRIGHTNESS -> adjustBrightness(action)
-            JarvisActionType.RINGER_MODE -> setRingerMode(action)
-            JarvisActionType.MEDIA -> controlMedia(action)
-            JarvisActionType.SET_ALARM -> setAlarm(action)
-            JarvisActionType.SET_TIMER -> setTimer(action)
-            JarvisActionType.OPEN_SETTINGS -> openSystemSettings(action)
-            JarvisActionType.REMEMBER_NOTE -> rememberNote(action)
-            JarvisActionType.RECALL_NOTES -> recallNotes(action)
-            JarvisActionType.DEVICE_STATUS -> getDeviceStatus(action)
-            else -> ActionExecutionResult(action, false, "Unsupported direct device action")
+                JarvisActionType.CALL -> placeCall(action, resolvedContact)
+                JarvisActionType.SEND_SMS -> sendSms(action, resolvedContact)
+                JarvisActionType.SEND_WHATSAPP -> sendWhatsApp(action, resolvedContact)
+                JarvisActionType.SEARCH_WEB -> searchWebOrYouTube(action)
+                JarvisActionType.NAVIGATE_MAPS -> navigateMaps(action)
+                JarvisActionType.OPEN_CAMERA -> openCamera(action)
+                JarvisActionType.FLASHLIGHT -> toggleFlashlight(action)
+                JarvisActionType.VOLUME -> adjustVolume(action)
+                JarvisActionType.BRIGHTNESS -> adjustBrightness(action)
+                JarvisActionType.RINGER_MODE -> setRingerMode(action)
+                JarvisActionType.MEDIA -> controlMedia(action)
+                JarvisActionType.SET_ALARM -> setAlarm(action)
+                JarvisActionType.SET_TIMER -> setTimer(action)
+                JarvisActionType.OPEN_SETTINGS -> openSystemSettings(action)
+                JarvisActionType.REMEMBER_NOTE -> rememberNote(action)
+                JarvisActionType.RECALL_NOTES -> recallNotes(action)
+                JarvisActionType.DEVICE_STATUS -> getDeviceStatus(action)
+                else -> ActionExecutionResult(action, false, "Unsupported direct device action")
+            }
+        } catch (e: Exception) {
+            ActionExecutionResult(action, false, e.localizedMessage ?: "Device execution error")
         }
     }
 
-    private suspend fun placeCall(action: JarvisPlannedAction): ActionExecutionResult {
+    private suspend fun resolveSingleOrFallback(rawTarget: String): ContactMatch? {
+        if (rawTarget.isBlank()) return null
+        return when (val res = contactRepo.resolveContact(rawTarget)) {
+            is ContactResolution.Exact -> res.match
+            is ContactResolution.Ambiguous -> res.candidates.firstOrNull()
+            ContactResolution.NotFound -> null
+        }
+    }
+
+    private suspend fun placeCall(
+        action: JarvisPlannedAction,
+        preResolved: ContactMatch?
+    ): ActionExecutionResult {
         val rawTarget = action.target.ifBlank { action.text }.trim()
         if (rawTarget.isBlank()) {
             return ActionExecutionResult(action, false, "No contact or number specified")
         }
 
-        val resolved = resolvePhoneNumber(rawTarget)
-        val phoneNumber = resolved.first
-        val displayName = resolved.second
-
-        if (phoneNumber.isBlank()) {
+        val match = preResolved ?: resolveSingleOrFallback(rawTarget)
+        if (match == null || match.phoneNumber.isBlank()) {
             return ActionExecutionResult(
                 action,
                 false,
-                "Could not find a phone number for \"$rawTarget\". Grant Contacts permission or speak the digits."
+                "Could not find a phone number for \"$rawTarget\". Add a Contact Alias or grant Contacts permission."
             )
         }
 
@@ -113,7 +132,7 @@ class DeviceActionExecutor(
 
         val intent = Intent(
             if (hasCallPermission) Intent.ACTION_CALL else Intent.ACTION_DIAL,
-            Uri.parse("tel:${Uri.encode(phoneNumber)}")
+            Uri.parse("tel:${Uri.encode(match.phoneNumber)}")
         ).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
@@ -121,17 +140,20 @@ class DeviceActionExecutor(
         return try {
             context.startActivity(intent)
             val mode = if (hasCallPermission) "Calling" else "Dialing"
-            ActionExecutionResult(action, true, "$mode $displayName ($phoneNumber)")
+            ActionExecutionResult(action, true, "$mode ${match.displayName} (${match.phoneNumber})")
         } catch (e: Exception) {
             ActionExecutionResult(action, false, "Call failed: ${e.localizedMessage}")
         }
     }
 
-    private suspend fun sendSms(action: JarvisPlannedAction): ActionExecutionResult {
+    private suspend fun sendSms(
+        action: JarvisPlannedAction,
+        preResolved: ContactMatch?
+    ): ActionExecutionResult {
         val rawTarget = action.target.trim()
         val messageBody = action.text.trim()
-        val resolved = if (rawTarget.isNotBlank()) resolvePhoneNumber(rawTarget) else ("" to "")
-        val number = resolved.first
+        val match = preResolved ?: resolveSingleOrFallback(rawTarget)
+        val number = match?.phoneNumber.orEmpty()
 
         val uri = if (number.isNotBlank()) {
             Uri.parse("smsto:${Uri.encode(number)}")
@@ -144,18 +166,24 @@ class DeviceActionExecutor(
         }
         return try {
             context.startActivity(intent)
-            val who = resolved.second.ifBlank { rawTarget.ifBlank { "recipient" } }
+            val who = match?.displayName ?: rawTarget.ifBlank { "recipient" }
             ActionExecutionResult(action, true, "Opened SMS draft for $who")
         } catch (e: Exception) {
             ActionExecutionResult(action, false, "Could not open SMS app: ${e.localizedMessage}")
         }
     }
 
-    private suspend fun sendWhatsApp(action: JarvisPlannedAction): ActionExecutionResult {
+    private suspend fun sendWhatsApp(
+        action: JarvisPlannedAction,
+        preResolved: ContactMatch?
+    ): ActionExecutionResult {
+        if (!appRepo.isPackageAllowed("com.whatsapp")) {
+            return ActionExecutionResult(action, false, "WhatsApp is blocked in App Access Manager.")
+        }
         val rawTarget = action.target.trim()
         val msg = action.text.trim()
-        val resolved = if (rawTarget.isNotBlank()) resolvePhoneNumber(rawTarget) else ("" to "")
-        val digits = resolved.first.filter { it.isDigit() || it == '+' }.removePrefix("+")
+        val match = preResolved ?: resolveSingleOrFallback(rawTarget)
+        val digits = match?.phoneNumber.orEmpty().filter { it.isDigit() || it == '+' }.removePrefix("+")
 
         val url = if (digits.isNotBlank()) {
             "https://wa.me/$digits?text=${URLEncoder.encode(msg, "UTF-8")}"
@@ -167,7 +195,7 @@ class DeviceActionExecutor(
         }
         return try {
             context.startActivity(intent)
-            val who = resolved.second.ifBlank { rawTarget.ifBlank { "WhatsApp" } }
+            val who = match?.displayName ?: rawTarget.ifBlank { "WhatsApp" }
             ActionExecutionResult(action, true, "Opened WhatsApp message for $who")
         } catch (e: Exception) {
             ActionExecutionResult(action, false, "WhatsApp failed: ${e.localizedMessage}")
@@ -494,52 +522,4 @@ class DeviceActionExecutor(
         }
         return ActionExecutionResult(action, true, msg)
     }
-
-    private suspend fun resolvePhoneNumber(query: String): Pair<String, String> =
-        withContext(Dispatchers.IO) {
-            val digitsOnly = query.filter { it.isDigit() || it == '+' }
-            if (digitsOnly.length >= 3 && query.count { it.isLetter() } <= 1) {
-                return@withContext digitsOnly to digitsOnly
-            }
-
-            val hasContacts = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.READ_CONTACTS
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!hasContacts) {
-                return@withContext "" to query
-            }
-
-            val normQuery = query.lowercase().trim()
-            var bestMatch: Pair<String, String>? = null
-            try {
-                context.contentResolver.query(
-                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-                    arrayOf(
-                        ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
-                        ContactsContract.CommonDataKinds.Phone.NUMBER
-                    ),
-                    null,
-                    null,
-                    null
-                )?.use { cursor ->
-                    val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
-                    val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
-                    while (cursor.moveToNext()) {
-                        val name = cursor.getString(nameIdx)?.trim().orEmpty()
-                        val number = cursor.getString(numIdx)?.trim().orEmpty()
-                        if (name.isEmpty() || number.isEmpty()) continue
-                        val lower = name.lowercase()
-                        if (lower == normQuery) {
-                            return@withContext number to name
-                        }
-                        if (bestMatch == null && (lower.contains(normQuery) || normQuery.contains(lower))) {
-                            bestMatch = number to name
-                        }
-                    }
-                }
-            } catch (_: Exception) {
-            }
-            bestMatch ?: ("" to query)
-        }
 }

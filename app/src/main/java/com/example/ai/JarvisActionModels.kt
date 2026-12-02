@@ -40,6 +40,10 @@ enum class JarvisActionType(val wireName: String) {
             return entries.firstOrNull { it.wireName.equals(value.trim(), ignoreCase = true) }
                 ?: WAIT
         }
+
+        fun isKnownWire(value: String): Boolean {
+            return entries.any { it.wireName.equals(value.trim(), ignoreCase = true) }
+        }
     }
 }
 
@@ -61,6 +65,14 @@ data class ActionExecutionResult(
     val action: JarvisPlannedAction,
     val success: Boolean,
     val detail: String
+)
+
+data class TaskStepEntry(
+    val stepNumber: Int,
+    val engine: String,
+    val summary: String,
+    val succeeded: Boolean,
+    val timestamp: Long = System.currentTimeMillis()
 )
 
 data class CompactUiNode(
@@ -89,11 +101,15 @@ data class CompactUiNode(
 data class ScreenSnapshot(
     val packageName: String,
     val elements: List<CompactUiNode>,
-    val capturedAtMillis: Long = System.currentTimeMillis()
+    val capturedAtMillis: Long = System.currentTimeMillis(),
+    val blockedByAppAccess: Boolean = false
 ) {
     val isTreeEmpty: Boolean get() = elements.isEmpty()
 
     fun toCompactPrompt(): String {
+        if (blockedByAppAccess) {
+            return "Active package: $packageName\nScreen data: BLOCKED BY APP ACCESS MANAGER (do not interact or read sensitive app)"
+        }
         if (elements.isEmpty()) {
             return "Active package: $packageName\nInteractive elements: NONE (node tree empty)"
         }

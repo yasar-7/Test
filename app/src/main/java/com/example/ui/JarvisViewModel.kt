@@ -5,7 +5,9 @@ import android.app.Application
 import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import android.text.TextUtils
 import androidx.core.content.ContextCompat
@@ -13,9 +15,13 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.JarvisApplication
 import com.example.accessibility.JarvisAccessibilityService
+import com.example.ai.LocalLlmStatus
+import com.example.ai.LocalModelPreset
 import com.example.data.local.AppPackageEntity
 import com.example.data.local.CommandLogEntity
+import com.example.data.local.ContactAliasEntity
 import com.example.data.prefs.AiProvider
+import com.example.data.prefs.ApiKeyEntry
 import com.example.data.prefs.JarvisSettings
 import com.example.data.prefs.ListeningMode
 import com.example.service.JarvisForegroundService
@@ -24,17 +30,31 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 data class SystemReadiness(
     val hasMicPermission: Boolean = false,
     val hasNotificationPermission: Boolean = true,
     val hasPhonePermissions: Boolean = false,
     val accessibilityEnabled: Boolean = false,
+    val hasOverlayPermission: Boolean = false,
+    val isBatteryOptimizationIgnored: Boolean = false,
     val canWriteSettings: Boolean = false,
     val hasDndPolicyAccess: Boolean = false
-)
+) {
+    val coreOnboardingComplete: Boolean
+        get() = hasMicPermission &&
+            hasNotificationPermission &&
+            accessibilityEnabled &&
+            hasOverlayPermission &&
+            isBatteryOptimizationIgnored
+}
 
 class JarvisViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as JarvisApplication
@@ -50,6 +70,18 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     val commandLogs: StateFlow<List<CommandLogEntity>> = app.historyRepo.recentLogs
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
+    val contactAliases: StateFlow<List<ContactAliasEntity>> = app.contactRepo.aliases
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    val apiKeys: StateFlow<List<ApiKeyEntry>> = app.apiKeyVault.keys
+    val activeKeyId: StateFlow<String?> = app.apiKeyVault.activeKeyId
+
+    val localLlmStatus: StateFlow<LocalLlmStatus> = app.localLlmEngine.status
+    val localModelPresets: List<LocalModelPreset> = app.localLlmEngine.getPresets()
+
+    private val _installedLocalModels = MutableStateFlow<List<File>>(emptyList())
+    val installedLocalModels: StateFlow<List<File>> = _installedLocalModels.asStateFlow()
+
     private val _readiness = MutableStateFlow(SystemReadiness())
     val readiness: StateFlow<SystemReadiness> = _readiness.asStateFlow()
 
@@ -62,9 +94,22 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private val _isVerifyingKey = MutableStateFlow(false)
     val isVerifyingKey: StateFlow<Boolean> = _isVerifyingKey.asStateFlow()
 
+    private val _localLlmMessage = MutableStateFlow<Pair<Boolean, String>?>(null)
+    val localLlmMessage: StateFlow<Pair<Boolean, String>?> = _localLlmMessage.asStateFlow()
+
     init {
         viewModelScope.launch {
             app.appPackageRepo.ensureIndexed()
+            val s = app.prefsRepo.settings.first()
+            if (s.customGeminiApiKey.isNotBlank()) {
+                app.apiKeyVault.migrateLegacyKeyIfNeeded(
+                    legacyKey = s.customGeminiApiKey,
+                    legacyProvider = s.aiProvider,
+                    legacyModel = s.customModelId,
+                    legacyBaseUrl = s.customBaseUrl
+                )
+            }
+            refreshInstalledLocalModels()
         }
         refreshReadiness()
     }
@@ -84,6 +129,9 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         val contactsOk = ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CONTACTS) ==
             PackageManager.PERMISSION_GRANTED
         val a11y = isAccessibilityEnabled(ctx) || JarvisAccessibilityService.instance != null
+        val overlayOk = Settings.canDrawOverlays(ctx)
+        val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val batteryIgnored = pm?.isIgnoringBatteryOptimizations(ctx.packageName) == true
         val writeSettings = Settings.System.canWrite(ctx)
         val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         val dndAccess = nm?.isNotificationPolicyAccessGranted == true
@@ -94,9 +142,15 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
             hasNotificationPermission = notif,
             hasPhonePermissions = callOk && contactsOk,
             accessibilityEnabled = a11y,
+            hasOverlayPermission = overlayOk,
+            isBatteryOptimizationIgnored = batteryIgnored,
             canWriteSettings = writeSettings,
             hasDndPolicyAccess = dndAccess
         )
+    }
+
+    fun refreshInstalledLocalModels() {
+        _installedLocalModels.value = app.localLlmEngine.listInstalledModelFiles()
     }
 
     fun toggleWakeService() {
@@ -121,6 +175,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun stopCurrentTask() {
+        app.commandCoordinator.stopCurrentTask()
+    }
+
     fun captureScreenNow() {
         val service = JarvisAccessibilityService.instance
         if (service != null) {
@@ -133,7 +191,43 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     fun refreshAppIndex() {
         viewModelScope.launch {
             val count = app.appPackageRepo.refreshAppIndex()
-            _indexBanner.value = "Indexed $count launchable apps into local cache."
+            _indexBanner.value = "Indexed $count launchable apps (banking/UPI apps defaulted OFF)."
+        }
+    }
+
+    fun setAppAllowed(packageName: String, allowed: Boolean) {
+        viewModelScope.launch {
+            app.appPackageRepo.setAppAllowed(packageName, allowed)
+        }
+    }
+
+    fun setAppTrusted(packageName: String, trusted: Boolean) {
+        viewModelScope.launch {
+            app.appPackageRepo.setAppTrusted(packageName, trusted)
+        }
+    }
+
+    fun upsertContactAlias(
+        alias: String,
+        displayName: String,
+        phoneNumber: String,
+        isTrusted: Boolean,
+        existingId: Long = 0L
+    ) {
+        viewModelScope.launch {
+            app.contactRepo.upsertAlias(alias, displayName, phoneNumber, isTrusted, existingId)
+        }
+    }
+
+    fun setContactAliasTrusted(id: Long, trusted: Boolean) {
+        viewModelScope.launch {
+            app.contactRepo.setAliasTrusted(id, trusted)
+        }
+    }
+
+    fun deleteContactAlias(id: Long) {
+        viewModelScope.launch {
+            app.contactRepo.deleteAlias(id)
         }
     }
 
@@ -147,77 +241,205 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun saveAndVerifyApiKey(
+    fun saveAndTestApiKey(
+        existingId: String?,
+        label: String,
         provider: AiProvider,
         apiKey: String,
-        modelId: String,
-        baseUrl: String
+        baseUrl: String,
+        preferredModel: String = ""
     ) {
         val trimmedKey = apiKey.trim()
-        val trimmedModel = modelId.trim()
-        val trimmedBaseUrl = baseUrl.trim()
+        val trimmedUrl = baseUrl.trim()
+        if (trimmedKey.isEmpty()) {
+            _apiKeyStatus.value = false to "Paste an API key first."
+            return
+        }
         viewModelScope.launch {
-            val resolvedProvider = if (trimmedKey.isNotEmpty() && provider == AiProvider.AUTO) {
-                app.llmPlanner.resolveProvider(provider, trimmedKey, trimmedBaseUrl)
-            } else {
-                provider
-            }
-            app.prefsRepo.setAiConfig(
-                provider = resolvedProvider,
-                apiKey = trimmedKey,
-                modelId = trimmedModel,
-                baseUrl = trimmedBaseUrl
-            )
-            if (trimmedKey.isEmpty()) {
-                _apiKeyStatus.value = true to "Cleared custom API key. Using Firebase AI Logic + Offline Engine."
-                return@launch
-            }
             _isVerifyingKey.value = true
             _apiKeyStatus.value = null
-            val res = app.llmPlanner.verifyApiKey(
+            val resolvedProvider = app.llmPlanner.resolveProvider(provider, trimmedKey, trimmedUrl)
+            val savedEntry = app.apiKeyVault.addOrUpdateKey(
+                ApiKeyEntry(
+                    id = existingId ?: java.util.UUID.randomUUID().toString(),
+                    label = label.trim().ifBlank { "${resolvedProvider.label} Key" },
+                    provider = resolvedProvider,
+                    apiKey = trimmedKey,
+                    selectedModel = preferredModel.trim(),
+                    customBaseUrl = trimmedUrl,
+                    enabled = true
+                ),
+                makeActive = true
+            )
+
+            val res = app.llmPlanner.testKeyAndFetchModels(
                 provider = resolvedProvider,
                 apiKey = trimmedKey,
-                modelId = trimmedModel,
-                customBaseUrl = trimmedBaseUrl
+                customBaseUrl = trimmedUrl,
+                preferredModel = preferredModel
             )
             _isVerifyingKey.value = false
-            _apiKeyStatus.value = res.fold(
-                onSuccess = { msg -> true to msg },
-                onFailure = { err -> false to (err.localizedMessage ?: "Verification failed") }
+            res.fold(
+                onSuccess = { (models, workingModel) ->
+                    app.apiKeyVault.updateModelsForKey(savedEntry.id, models, workingModel)
+                    app.prefsRepo.setAiConfig(resolvedProvider, trimmedKey, workingModel, trimmedUrl)
+                    _apiKeyStatus.value = true to "${resolvedProvider.label} verified (${models.size} models found). Active model: $workingModel"
+                },
+                onFailure = { err ->
+                    val realMsg = err.localizedMessage ?: err.message ?: err.javaClass.simpleName
+                    app.apiKeyVault.recordKeyError(savedEntry.id, realMsg)
+                    _apiKeyStatus.value = false to realMsg
+                }
             )
         }
     }
 
-    fun clearCustomApiKey() {
+    fun refreshModelsForKey(entry: ApiKeyEntry) {
         viewModelScope.launch {
-            app.prefsRepo.setAiConfig(
-                provider = AiProvider.AUTO,
-                apiKey = "",
-                modelId = "",
-                baseUrl = ""
+            _isVerifyingKey.value = true
+            _apiKeyStatus.value = null
+            val res = app.llmPlanner.fetchAvailableModels(
+                provider = entry.provider,
+                apiKey = entry.apiKey,
+                customBaseUrl = entry.customBaseUrl
             )
-            _apiKeyStatus.value = true to "Custom API key removed."
+            _isVerifyingKey.value = false
+            res.fold(
+                onSuccess = { models ->
+                    val chosen = entry.selectedModel.takeIf { it in models } ?: models.first()
+                    app.apiKeyVault.updateModelsForKey(entry.id, models, chosen)
+                    _apiKeyStatus.value = true to "Loaded ${models.size} working models for ${entry.label}. Selected: $chosen"
+                },
+                onFailure = { err ->
+                    val realMsg = err.localizedMessage ?: err.message ?: "Failed to fetch models."
+                    app.apiKeyVault.recordKeyError(entry.id, realMsg)
+                    _apiKeyStatus.value = false to realMsg
+                }
+            )
+        }
+    }
+
+    fun testSavedKey(entry: ApiKeyEntry) {
+        saveAndTestApiKey(
+            existingId = entry.id,
+            label = entry.label,
+            provider = entry.provider,
+            apiKey = entry.apiKey,
+            baseUrl = entry.customBaseUrl,
+            preferredModel = entry.selectedModel
+        )
+    }
+
+    fun selectActiveApiKey(id: String) {
+        app.apiKeyVault.setActiveKey(id)
+    }
+
+    fun selectModelForKey(id: String, modelId: String) {
+        app.apiKeyVault.updateSelectedModel(id, modelId)
+        val entry = apiKeys.value.firstOrNull { it.id == id }
+        if (entry != null && activeKeyId.value == id) {
+            viewModelScope.launch {
+                app.prefsRepo.setAiConfig(entry.provider, entry.apiKey, modelId, entry.customBaseUrl)
+            }
+        }
+    }
+
+    fun toggleKeyEnabled(id: String, enabled: Boolean) {
+        app.apiKeyVault.toggleKeyEnabled(id, enabled)
+    }
+
+    fun deleteApiKey(id: String) {
+        app.apiKeyVault.deleteKey(id)
+        if (app.apiKeyVault.keys.value.isEmpty()) {
+            viewModelScope.launch { app.prefsRepo.clearLegacyApiKey() }
+        }
+        _apiKeyStatus.value = null
+    }
+
+    fun clearApiKeyStatus() {
+        _apiKeyStatus.value = null
+    }
+
+    fun downloadLocalModelPreset(preset: LocalModelPreset) {
+        viewModelScope.launch {
+            _localLlmMessage.value = null
+            val res = app.localLlmEngine.downloadPreset(preset)
+            res.fold(
+                onSuccess = { file ->
+                    app.prefsRepo.setLocalLlmModel(file.absolutePath, preset.id)
+                    refreshInstalledLocalModels()
+                    _localLlmMessage.value = true to "Downloaded ${preset.name} (${file.length() / (1024 * 1024)} MB). Will lazy-load on demand & unload after 60s idle."
+                },
+                onFailure = { err ->
+                    _localLlmMessage.value = false to (err.localizedMessage ?: "Download failed.")
+                }
+            )
+        }
+    }
+
+    fun importLocalModelUri(uri: Uri) {
+        viewModelScope.launch {
+            _localLlmMessage.value = null
+            val res = app.localLlmEngine.importModelFromUri(uri)
+            res.fold(
+                onSuccess = { file ->
+                    app.prefsRepo.setLocalLlmModel(file.absolutePath, "custom")
+                    refreshInstalledLocalModels()
+                    _localLlmMessage.value = true to "Imported local model: ${file.name} (${file.length() / (1024 * 1024)} MB)."
+                },
+                onFailure = { err ->
+                    _localLlmMessage.value = false to (err.localizedMessage ?: "Import failed.")
+                }
+            )
+        }
+    }
+
+    fun selectLocalModelFile(file: File) {
+        viewModelScope.launch {
+            app.prefsRepo.setLocalLlmModel(file.absolutePath, file.name)
+            _localLlmMessage.value = true to "Active local model set to ${file.name}."
+        }
+    }
+
+    fun unloadLocalModelNow() {
+        viewModelScope.launch {
+            app.localLlmEngine.unloadNow()
+            _localLlmMessage.value = true to "Local LLM unloaded from RAM."
+        }
+    }
+
+    fun buildExportLogsText(): String {
+        val logs = commandLogs.value.take(100)
+        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
+        return buildString {
+            appendLine("=== JARVIS DEBUG REPORT (${logs.size} logs) ===")
+            appendLine("Phase: ${liveState.value.phase.label} | Accessibility: ${readiness.value.accessibilityEnabled}")
+            appendLine()
+            logs.forEachIndexed { idx, log ->
+                appendLine("---- LOG #${idx + 1} [${fmt.format(Date(log.timestamp))}] (${log.durationMs}ms) ----")
+                appendLine("Command: ${log.commandText}")
+                appendLine("Engine: ${log.engineUsed} | Package: ${log.activePackage} | Succeeded: ${log.succeeded}")
+                if (log.errorMessage != null) appendLine("Error: ${log.errorMessage}")
+                if (log.spokenReply.isNotBlank()) appendLine("Spoken Reply: ${log.spokenReply}")
+                if (log.stepResultsText.isNotBlank()) {
+                    appendLine("Step Results:\n${log.stepResultsText}")
+                }
+                if (log.filteredNodeTree.isNotBlank()) {
+                    appendLine("Filtered Node Tree:\n${log.filteredNodeTree}")
+                }
+                if (log.sentPromptJson.isNotBlank()) {
+                    appendLine("Prompt JSON Sent:\n${log.sentPromptJson}")
+                }
+                if (log.actionsJson.isNotBlank()) {
+                    appendLine("Action JSON Received:\n${log.actionsJson}")
+                }
+                appendLine()
+            }
         }
     }
 
     fun updateListeningMode(mode: ListeningMode) {
-        viewModelScope.launch {
-            app.prefsRepo.setListeningMode(mode)
-        }
-    }
-
-    fun updateAiProvider(provider: AiProvider) {
-        viewModelScope.launch {
-            app.prefsRepo.setAiProvider(provider)
-        }
-    }
-
-    fun updateCustomModelId(modelId: String) {
-        viewModelScope.launch { app.prefsRepo.setCustomModelId(modelId) }
-    }
-
-    fun updateCustomBaseUrl(baseUrl: String) {
-        viewModelScope.launch { app.prefsRepo.setCustomBaseUrl(baseUrl) }
+        viewModelScope.launch { app.prefsRepo.setListeningMode(mode) }
     }
 
     fun updateOfflineFirstMode(enabled: Boolean) {
@@ -226,6 +448,18 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun updateOfflineOnlyMode(enabled: Boolean) {
         viewModelScope.launch { app.prefsRepo.setOfflineOnlyMode(enabled) }
+    }
+
+    fun updateUseLocalLlmFallback(enabled: Boolean) {
+        viewModelScope.launch { app.prefsRepo.setUseLocalLlmFallback(enabled) }
+    }
+
+    fun updateConfirmSensitiveActions(enabled: Boolean) {
+        viewModelScope.launch { app.prefsRepo.setConfirmSensitiveActions(enabled) }
+    }
+
+    fun updateSkipConfirmForTrusted(enabled: Boolean) {
+        viewModelScope.launch { app.prefsRepo.setSkipConfirmForTrusted(enabled) }
     }
 
     fun updateWakeSensitivity(value: Float) {
@@ -245,7 +479,11 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun updateMaxSteps(steps: Int) {
-        viewModelScope.launch { app.prefsRepo.setMaxSteps(steps.coerceIn(1, 8)) }
+        viewModelScope.launch { app.prefsRepo.setMaxSteps(steps.coerceIn(1, 15)) }
+    }
+
+    fun dismissOnboarding() {
+        viewModelScope.launch { app.prefsRepo.setOnboardingDismissed(true) }
     }
 
     private fun isAccessibilityEnabled(context: Context): Boolean {

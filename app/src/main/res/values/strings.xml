@@ -1,11 +1,12 @@
 <resources>
     <string name="app_name">Jarvis</string>
-    <string name="accessibility_service_description">Allows Jarvis to read interactive on-screen elements and perform voice-commanded taps, typing, scrolling, and navigation actions.</string>
+    <string name="accessibility_service_description">Allows Jarvis to read interactive on-screen elements (respecting App Access toggles and hiding passwords/OTPs) and perform voice-commanded taps, typing, scrolling, and navigation.</string>
     <string name="accessibility_service_label">Jarvis Screen Control</string>
     <string name="notification_channel_name">Jarvis Wake Engine</string>
-    <string name="notification_channel_description">Keeps low-power Hey Jarvis wake-word detection active even when the screen is off.</string>
-    <string name="nav_console">Console</string>
-    <string name="nav_activity">Inspector</string>
-    <string name="nav_setup">Engine</string>
+    <string name="notification_channel_description">Keeps Hey Jarvis wake-word listening active even when the screen is off or locked.</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_apps">Apps</string>
+    <string name="nav_api_corner">API Corner</string>
+    <string name="nav_debug_settings">Debug</string>
     <string name="wake_greeting">I hear you, boss</string>
 </resources>
