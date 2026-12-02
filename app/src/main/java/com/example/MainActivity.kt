@@ -155,6 +155,22 @@ private fun JarvisAppRoot(
         )
     }
 
+    val openWriteSettings = {
+        context.startActivity(
+            Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS).apply {
+                data = android.net.Uri.parse("package:${context.packageName}")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        )
+    }
+
+    val openDndSettings = {
+        context.startActivity(
+            Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    }
+
     val openBatterySettings = {
         context.startActivity(
             Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
@@ -269,6 +285,7 @@ private fun JarvisAppRoot(
                                 onToggleWakeService = { viewModel.toggleWakeService() },
                                 onTriggerVoiceCommand = { viewModel.triggerVoiceCommand() },
                                 onSubmitTextCommand = { viewModel.submitTextCommand(it) },
+                                onSelectListeningMode = { viewModel.updateListeningMode(it) },
                                 onRequestPermissions = requestAllPermissions,
                                 onOpenAccessibilitySettings = openAccessibilitySettings,
                                 onOpenEngineSettings = { navigateTo(JarvisNavDestination.Setup.route) }
@@ -296,12 +313,15 @@ private fun JarvisAppRoot(
                                 isVerifyingKey = isVerifyingKey,
                                 onRequestPermissions = requestAllPermissions,
                                 onOpenAccessibilitySettings = openAccessibilitySettings,
+                                onOpenWriteSettings = openWriteSettings,
+                                onOpenDndSettings = openDndSettings,
                                 onOpenBatterySettings = openBatterySettings,
-                                onSaveAndVerifyApiKey = { key, model ->
-                                    viewModel.saveAndVerifyApiKey(key, model)
+                                onSelectListeningMode = { viewModel.updateListeningMode(it) },
+                                onSaveAndVerifyApiKey = { provider, key, model, baseUrl ->
+                                    viewModel.saveAndVerifyApiKey(provider, key, model, baseUrl)
                                 },
                                 onClearApiKey = { viewModel.clearCustomApiKey() },
-                                onModelChange = { viewModel.updateCustomModelId(it) },
+                                onProviderChange = { viewModel.updateAiProvider(it) },
                                 onOfflineFirstChange = { viewModel.updateOfflineFirstMode(it) },
                                 onOfflineOnlyChange = { viewModel.updateOfflineOnlyMode(it) },
                                 onWakeSensitivityChange = { viewModel.updateWakeSensitivity(it) },

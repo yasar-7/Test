@@ -3,6 +3,7 @@ package com.example.ai
 import android.graphics.Bitmap
 import android.util.Base64
 import android.util.Log
+import com.example.data.prefs.AiProvider
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Schema
@@ -35,31 +36,47 @@ class JarvisLlmPlanner {
     }
 
     private val systemPrompt = """
-        You are Jarvis, an ultra-fast, capable personal Android voice assistant.
-        Given the user's command and a compact list of clickable/interactive on-screen elements, return a JSON plan of actions and a short spoken reply.
+        You are Jarvis, an ultra-fast, capable personal Android AI assistant with full phone control.
+        Given the user's command and a compact list of clickable/interactive on-screen elements, return ONLY a valid JSON object:
+        {
+          "actions": [
+            {"action": "<action_name>", "target": "<target>", "text": "<text>"}
+          ],
+          "reply": "<concise spoken reply under 25 words>",
+          "done": true
+        }
 
         Supported actions:
         - open_app: target = app name (e.g. "YouTube", "Settings", "WhatsApp", "Chrome")
         - call: target = contact name or phone number
         - send_sms: target = contact name or phone number, text = message body
+        - send_whatsapp: target = contact name or phone number, text = message body
         - search_web: target = "youtube" or "google", text = search query
+        - navigate_maps: target = destination name or address
+        - open_camera: target = "photo" or "video"
         - flashlight: target = "on", "off", or "toggle"
-        - volume: target = "up", "down", "mute", or "unmute"
-        - media: target = "play", "pause", "next", or "previous"
+        - volume: target = "up", "down", "max", "mute", or "unmute"
+        - brightness: target = "up", "down", "max", "min", or percentage like "50"
+        - ringer_mode: target = "silent", "vibrate", or "normal"
+        - media: target = "play", "pause", "next", "previous", or "stop"
         - set_alarm: target = "HH:MM" (24h), text = alarm label
         - set_timer: target = seconds (e.g. "300"), text = timer label
-        - open_settings: target = "wifi", "bluetooth", "display", "sound", "apps", or "main"
+        - open_settings: target = "wifi", "bluetooth", "display", "sound", "apps", "battery", "location", or "main"
         - click: target = element ID (e.g. "#3") or visible label
+        - long_click: target = element ID (e.g. "#3") or visible label
         - type: target = editable element ID (e.g. "#2", or "" if focused), text = string to enter
         - scroll: target = "down", "up", "left", or "right"
-        - back / home: navigate globally; target = ""
+        - back / home / recent_apps / open_notifications / open_quick_settings / take_screenshot / lock_screen / read_screen
+        - remember_note: text = fact or note to save locally
+        - recall_notes: retrieve saved notes
+        - device_status: target = "battery", "time", "date", or "all"
         - wait: text = milliseconds (e.g. "1000")
 
-        Efficiency & safety:
-        - Prefer open_app, call, send_sms, search_web, flashlight, volume, media, set_alarm, set_timer, open_settings directly when appropriate.
-        - If the user asks a general question or what is on screen without needing a tap, return actions: [] and put the answer in reply, with done: true.
-        - If more steps remain after opening an app or tapping, set done: false so Jarvis re-reads the new screen.
-        - Keep spoken replies concise and conversational (under 25 words).
+        Rules:
+        - Use open_app, call, send_whatsapp, send_sms, search_web, flashlight, volume, brightness, ringer_mode, media, set_alarm, set_timer directly when possible.
+        - If the user asks a general question or asks about the screen without tapping, return actions: [] and put the answer in reply, with done: true.
+        - If more UI steps remain after opening an app or tapping, set done: false so Jarvis reads the next screen.
+        - Output raw JSON only.
     """.trimIndent()
 
     private val actionItemSchema = Schema.obj(
@@ -68,28 +85,17 @@ class JarvisLlmPlanner {
                 values = JarvisActionType.entries.map { it.wireName },
                 description = "Action to perform"
             ),
-            "target" to Schema.string(
-                description = "Element ID (#1), app name, contact/phone, or direction"
-            ),
-            "text" to Schema.string(
-                description = "Text payload, query, message body, or wait duration in ms"
-            )
+            "target" to Schema.string(description = "Element ID (#1), app name, contact, or mode"),
+            "text" to Schema.string(description = "Text payload, query, message body, or ms")
         ),
         optionalProperties = listOf("target", "text")
     )
 
     private val planResponseSchema = Schema.obj(
         properties = mapOf(
-            "actions" to Schema.array(
-                items = actionItemSchema,
-                description = "Ordered list of JSON actions to execute"
-            ),
-            "reply" to Schema.string(
-                description = "Short spoken confirmation or answer"
-            ),
-            "done" to Schema.boolean(
-                description = "True if complete, false if another screen observation is needed"
-            )
+            "actions" to Schema.array(items = actionItemSchema, description = "Ordered actions"),
+            "reply" to Schema.string(description = "Short spoken reply"),
+            "done" to Schema.boolean(description = "True if complete")
         ),
         optionalProperties = listOf("done")
     )
@@ -102,9 +108,7 @@ class JarvisLlmPlanner {
                 responseMimeType = "application/json"
                 responseSchema = planResponseSchema
             },
-            systemInstruction = content {
-                text(systemPrompt)
-            }
+            systemInstruction = content { text(systemPrompt) }
         )
     }
 
@@ -114,8 +118,10 @@ class JarvisLlmPlanner {
         installedAppsHint: String,
         stepIndex: Int,
         previousActionsSummary: String,
+        provider: AiProvider,
         customApiKey: String,
         customModelId: String,
+        customBaseUrl: String,
         fallbackScreenshot: Bitmap? = null
     ): Result<JarvisLlmPlan> {
         val userPrompt = buildString {
@@ -125,19 +131,42 @@ class JarvisLlmPlanner {
                 appendLine("Completed so far: $previousActionsSummary")
             }
             if (installedAppsHint.isNotBlank()) {
-                appendLine("Sample installed apps: $installedAppsHint")
+                appendLine("Installed apps: $installedAppsHint")
             }
             appendLine()
             append(screenPrompt)
         }
 
-        if (customApiKey.isNotBlank()) {
-            return callDirectGeminiRest(
-                apiKey = customApiKey,
-                modelId = customModelId.ifBlank { "gemini-2.5-flash" },
-                userPrompt = userPrompt,
-                fallbackScreenshot = fallbackScreenshot
-            )
+        val key = customApiKey.trim()
+        if (key.isNotBlank()) {
+            val resolvedProvider = resolveProvider(provider, key, customBaseUrl)
+            val resolvedModel = resolveModel(resolvedProvider, customModelId)
+            val resolvedBaseUrl = resolveBaseUrl(resolvedProvider, customBaseUrl)
+
+            return when (resolvedProvider) {
+                AiProvider.GEMINI -> callGeminiRest(
+                    apiKey = key,
+                    modelId = resolvedModel,
+                    baseUrl = resolvedBaseUrl,
+                    userPrompt = userPrompt,
+                    fallbackScreenshot = fallbackScreenshot
+                )
+                AiProvider.ANTHROPIC -> callAnthropicRest(
+                    apiKey = key,
+                    modelId = resolvedModel,
+                    baseUrl = resolvedBaseUrl,
+                    userPrompt = userPrompt,
+                    fallbackScreenshot = fallbackScreenshot
+                )
+                else -> callOpenAiCompatibleRest(
+                    providerLabel = resolvedProvider.label,
+                    apiKey = key,
+                    modelId = resolvedModel,
+                    baseUrl = resolvedBaseUrl,
+                    userPrompt = userPrompt,
+                    fallbackScreenshot = fallbackScreenshot
+                )
+            }
         }
 
         return try {
@@ -169,7 +198,7 @@ class JarvisLlmPlanner {
             Log.e(TAG, "Firebase AI planning failed", e)
             val msg = e.localizedMessage ?: "Firebase AI failed."
             val friendly = if (msg.contains("403") || msg.contains("App Check", ignoreCase = true)) {
-                "Cloud AI requires your Gemini API Key in the Engine tab on sideloaded phones (App Check 403)."
+                "Add any API key (Gemini, OpenAI, Groq, OpenRouter, or Claude) in the Engine tab for cloud AI on sideloaded phones."
             } else {
                 msg
             }
@@ -177,9 +206,38 @@ class JarvisLlmPlanner {
         }
     }
 
-    private suspend fun callDirectGeminiRest(
+    fun resolveProvider(provider: AiProvider, apiKey: String, customBaseUrl: String): AiProvider {
+        if (provider != AiProvider.AUTO) return provider
+        if (customBaseUrl.isNotBlank()) return AiProvider.CUSTOM
+        return when {
+            apiKey.startsWith("AIza") -> AiProvider.GEMINI
+            apiKey.startsWith("gsk_") -> AiProvider.GROQ
+            apiKey.startsWith("sk-or-") -> AiProvider.OPENROUTER
+            apiKey.startsWith("sk-ant-") -> AiProvider.ANTHROPIC
+            apiKey.startsWith("sk-") -> AiProvider.OPENAI
+            else -> AiProvider.OPENAI
+        }
+    }
+
+    private fun resolveModel(provider: AiProvider, customModel: String): String {
+        val cleaned = customModel.trim()
+        if (cleaned.isNotEmpty() && !cleaned.equals("auto", ignoreCase = true)) return cleaned
+        return when (provider) {
+            AiProvider.AUTO -> "gemini-2.5-flash"
+            else -> provider.defaultModel
+        }
+    }
+
+    private fun resolveBaseUrl(provider: AiProvider, customBaseUrl: String): String {
+        val cleaned = customBaseUrl.trim().trimEnd('/')
+        if (cleaned.isNotEmpty()) return cleaned
+        return provider.defaultBaseUrl.ifBlank { AiProvider.OPENAI.defaultBaseUrl }
+    }
+
+    private suspend fun callGeminiRest(
         apiKey: String,
         modelId: String,
+        baseUrl: String,
         userPrompt: String,
         fallbackScreenshot: Bitmap?
     ): Result<JarvisLlmPlan> = withContext(Dispatchers.IO) {
@@ -187,52 +245,15 @@ class JarvisLlmPlanner {
             val partsArray = JSONArray().apply {
                 put(JSONObject().put("text", userPrompt))
                 if (fallbackScreenshot != null) {
-                    val baos = ByteArrayOutputStream()
-                    fallbackScreenshot.compress(Bitmap.CompressFormat.JPEG, 75, baos)
-                    val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
                     put(
                         JSONObject().put(
                             "inline_data",
                             JSONObject()
                                 .put("mime_type", "image/jpeg")
-                                .put("data", b64)
+                                .put("data", bitmapToJpegBase64(fallbackScreenshot))
                         )
                     )
                 }
-            }
-
-            val schemaJson = JSONObject().apply {
-                put("type", "OBJECT")
-                put(
-                    "properties",
-                    JSONObject()
-                        .put(
-                            "actions",
-                            JSONObject()
-                                .put("type", "ARRAY")
-                                .put(
-                                    "items",
-                                    JSONObject()
-                                        .put("type", "OBJECT")
-                                        .put(
-                                            "properties",
-                                            JSONObject()
-                                                .put(
-                                                    "action",
-                                                    JSONObject()
-                                                        .put("type", "STRING")
-                                                        .put("enum", JSONArray(JarvisActionType.entries.map { it.wireName }))
-                                                )
-                                                .put("target", JSONObject().put("type", "STRING"))
-                                                .put("text", JSONObject().put("type", "STRING"))
-                                        )
-                                        .put("required", JSONArray(listOf("action")))
-                                )
-                        )
-                        .put("reply", JSONObject().put("type", "STRING"))
-                        .put("done", JSONObject().put("type", "BOOLEAN"))
-                )
-                put("required", JSONArray(listOf("actions", "reply")))
             }
 
             val bodyJson = JSONObject().apply {
@@ -249,14 +270,12 @@ class JarvisLlmPlanner {
                     JSONObject()
                         .put("temperature", 0.2)
                         .put("responseMimeType", "application/json")
-                        .put("responseSchema", schemaJson)
                 )
             }
 
-            val url = "https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent"
+            val url = "$baseUrl/models/$modelId:generateContent?key=${apiKey.trim()}"
             val request = Request.Builder()
                 .url(url)
-                .addHeader("x-goog-api-key", apiKey.trim())
                 .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
 
@@ -264,27 +283,22 @@ class JarvisLlmPlanner {
                 httpClient.newCall(request).execute().use { resp ->
                     val respStr = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
-                        val errMsg = try {
-                            JSONObject(respStr).optJSONObject("error")?.optString("message")
-                        } catch (_: Exception) {
-                            null
-                        } ?: "Gemini API error (${resp.code})"
-                        return@withTimeout Result.failure(IllegalStateException(errMsg))
+                        return@withTimeout Result.failure(
+                            IllegalStateException(extractErrorMessage(respStr, resp.code))
+                        )
                     }
-
-                    val root = JSONObject(respStr)
-                    val text = root.optJSONArray("candidates")
+                    val text = JSONObject(respStr)
+                        .optJSONArray("candidates")
                         ?.optJSONObject(0)
                         ?.optJSONObject("content")
                         ?.optJSONArray("parts")
                         ?.optJSONObject(0)
                         ?.optString("text")
                         .orEmpty()
-
                     if (text.isBlank()) {
-                        return@withTimeout Result.failure(IllegalStateException("Gemini API returned empty response."))
+                        return@withTimeout Result.failure(IllegalStateException("Gemini returned empty response."))
                     }
-                    Result.success(parsePlanJson(text, "Gemini API Key ($modelId)"))
+                    Result.success(parsePlanJson(text, "Gemini ($modelId)"))
                 }
             }
         } catch (e: TimeoutCancellationException) {
@@ -292,53 +306,288 @@ class JarvisLlmPlanner {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Direct Gemini REST call failed", e)
-            Result.failure(IllegalStateException(e.localizedMessage ?: "Network call to Gemini API failed."))
+            Log.e(TAG, "Gemini REST call failed", e)
+            Result.failure(IllegalStateException(e.localizedMessage ?: "Gemini network call failed."))
         }
     }
 
-    suspend fun verifyApiKey(apiKey: String, modelId: String): Result<String> =
-        withContext(Dispatchers.IO) {
-            if (apiKey.isBlank()) {
-                return@withContext Result.failure(IllegalArgumentException("Enter an API key first."))
+    private suspend fun callOpenAiCompatibleRest(
+        providerLabel: String,
+        apiKey: String,
+        modelId: String,
+        baseUrl: String,
+        userPrompt: String,
+        fallbackScreenshot: Bitmap?
+    ): Result<JarvisLlmPlan> = withContext(Dispatchers.IO) {
+        try {
+            val userContent: Any = if (fallbackScreenshot != null) {
+                val b64 = bitmapToJpegBase64(fallbackScreenshot)
+                JSONArray()
+                    .put(JSONObject().put("type", "text").put("text", userPrompt))
+                    .put(
+                        JSONObject()
+                            .put("type", "image_url")
+                            .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$b64"))
+                    )
+            } else {
+                userPrompt
             }
-            try {
-                val payload = JSONObject().put(
-                    "contents",
-                    JSONArray().put(
-                        JSONObject().put(
-                            "parts",
-                            JSONArray().put(JSONObject().put("text", "Reply with only: OK"))
+
+            val messages = JSONArray()
+                .put(JSONObject().put("role", "system").put("content", systemPrompt))
+                .put(JSONObject().put("role", "user").put("content", userContent))
+
+            val endpoint = if (baseUrl.endsWith("/chat/completions")) {
+                baseUrl
+            } else {
+                "$baseUrl/chat/completions"
+            }
+
+            val bodyJson = JSONObject().apply {
+                put("model", modelId)
+                put("messages", messages)
+                put("temperature", 0.2)
+            }
+
+            val request = Request.Builder()
+                .url(endpoint)
+                .addHeader("Authorization", "Bearer ${apiKey.trim()}")
+                .addHeader("Content-Type", "application/json")
+                .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+
+            withTimeout(50_000L) {
+                httpClient.newCall(request).execute().use { resp ->
+                    val respStr = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        return@withTimeout Result.failure(
+                            IllegalStateException(extractErrorMessage(respStr, resp.code))
+                        )
+                    }
+                    val text = JSONObject(respStr)
+                        .optJSONArray("choices")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("message")
+                        ?.optString("content")
+                        .orEmpty()
+                    if (text.isBlank()) {
+                        return@withTimeout Result.failure(IllegalStateException("$providerLabel returned empty response."))
+                    }
+                    Result.success(parsePlanJson(text, "$providerLabel ($modelId)"))
+                }
+            }
+        } catch (e: TimeoutCancellationException) {
+            Result.failure(IllegalStateException("$providerLabel request timed out."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "$providerLabel REST call failed", e)
+            Result.failure(IllegalStateException(e.localizedMessage ?: "$providerLabel connection failed."))
+        }
+    }
+
+    private suspend fun callAnthropicRest(
+        apiKey: String,
+        modelId: String,
+        baseUrl: String,
+        userPrompt: String,
+        fallbackScreenshot: Bitmap?
+    ): Result<JarvisLlmPlan> = withContext(Dispatchers.IO) {
+        try {
+            val contentArray = JSONArray().apply {
+                if (fallbackScreenshot != null) {
+                    put(
+                        JSONObject()
+                            .put("type", "image")
+                            .put(
+                                "source",
+                                JSONObject()
+                                    .put("type", "base64")
+                                    .put("media_type", "image/jpeg")
+                                    .put("data", bitmapToJpegBase64(fallbackScreenshot))
+                            )
+                    )
+                }
+                put(JSONObject().put("type", "text").put("text", userPrompt))
+            }
+
+            val bodyJson = JSONObject().apply {
+                put("model", modelId)
+                put("max_tokens", 700)
+                put("system", systemPrompt)
+                put(
+                    "messages",
+                    JSONArray().put(JSONObject().put("role", "user").put("content", contentArray))
+                )
+            }
+
+            val endpoint = if (baseUrl.endsWith("/messages")) baseUrl else "$baseUrl/messages"
+            val request = Request.Builder()
+                .url(endpoint)
+                .addHeader("x-api-key", apiKey.trim())
+                .addHeader("anthropic-version", "2023-06-01")
+                .addHeader("Content-Type", "application/json")
+                .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+
+            withTimeout(50_000L) {
+                httpClient.newCall(request).execute().use { resp ->
+                    val respStr = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        return@withTimeout Result.failure(
+                            IllegalStateException(extractErrorMessage(respStr, resp.code))
+                        )
+                    }
+                    val text = JSONObject(respStr)
+                        .optJSONArray("content")
+                        ?.optJSONObject(0)
+                        ?.optString("text")
+                        .orEmpty()
+                    if (text.isBlank()) {
+                        return@withTimeout Result.failure(IllegalStateException("Claude returned empty response."))
+                    }
+                    Result.success(parsePlanJson(text, "Claude ($modelId)"))
+                }
+            }
+        } catch (e: TimeoutCancellationException) {
+            Result.failure(IllegalStateException("Claude request timed out."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Anthropic REST call failed", e)
+            Result.failure(IllegalStateException(e.localizedMessage ?: "Claude connection failed."))
+        }
+    }
+
+    suspend fun verifyApiKey(
+        provider: AiProvider,
+        apiKey: String,
+        modelId: String,
+        customBaseUrl: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val key = apiKey.trim()
+        if (key.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Enter an API key first."))
+        }
+        val resolvedProvider = resolveProvider(provider, key, customBaseUrl)
+        val resolvedModel = resolveModel(resolvedProvider, modelId)
+        val resolvedBase = resolveBaseUrl(resolvedProvider, customBaseUrl)
+
+        try {
+            when (resolvedProvider) {
+                AiProvider.GEMINI -> {
+                    val payload = JSONObject().put(
+                        "contents",
+                        JSONArray().put(
+                            JSONObject().put(
+                                "parts",
+                                JSONArray().put(JSONObject().put("text", "Reply OK"))
+                            )
                         )
                     )
-                )
-                val model = modelId.ifBlank { "gemini-2.5-flash" }
-                val request = Request.Builder()
-                    .url("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
-                    .addHeader("x-goog-api-key", apiKey.trim())
-                    .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-                    .build()
-
-                httpClient.newCall(request).execute().use { resp ->
-                    val body = resp.body?.string().orEmpty()
-                    if (resp.isSuccessful) {
-                        Result.success("Key verified with $model!")
-                    } else {
-                        val msg = try {
-                            JSONObject(body).optJSONObject("error")?.optString("message")
-                        } catch (_: Exception) {
-                            null
-                        } ?: "HTTP ${resp.code}"
-                        Result.failure(IllegalStateException(msg))
+                    val req = Request.Builder()
+                        .url("$resolvedBase/models/$resolvedModel:generateContent?key=$key")
+                        .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                        .build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        val body = resp.body?.string().orEmpty()
+                        if (resp.isSuccessful) {
+                            Result.success("Verified Gemini key ($resolvedModel)!")
+                        } else {
+                            Result.failure(IllegalStateException(extractErrorMessage(body, resp.code)))
+                        }
                     }
                 }
-            } catch (e: Exception) {
-                Result.failure(IllegalStateException(e.localizedMessage ?: "Connection failed"))
-            }
-        }
 
-    private fun parsePlanJson(rawJson: String, sourceEngine: String): JarvisLlmPlan {
-        val root = JSONObject(rawJson)
+                AiProvider.ANTHROPIC -> {
+                    val payload = JSONObject()
+                        .put("model", resolvedModel)
+                        .put("max_tokens", 16)
+                        .put(
+                            "messages",
+                            JSONArray().put(JSONObject().put("role", "user").put("content", "Reply OK"))
+                        )
+                    val endpoint = if (resolvedBase.endsWith("/messages")) resolvedBase else "$resolvedBase/messages"
+                    val req = Request.Builder()
+                        .url(endpoint)
+                        .addHeader("x-api-key", key)
+                        .addHeader("anthropic-version", "2023-06-01")
+                        .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                        .build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        val body = resp.body?.string().orEmpty()
+                        if (resp.isSuccessful) {
+                            Result.success("Verified Claude key ($resolvedModel)!")
+                        } else {
+                            Result.failure(IllegalStateException(extractErrorMessage(body, resp.code)))
+                        }
+                    }
+                }
+
+                else -> {
+                    val payload = JSONObject()
+                        .put("model", resolvedModel)
+                        .put(
+                            "messages",
+                            JSONArray().put(JSONObject().put("role", "user").put("content", "Reply OK"))
+                        )
+                        .put("max_tokens", 16)
+                    val endpoint = if (resolvedBase.endsWith("/chat/completions")) {
+                        resolvedBase
+                    } else {
+                        "$resolvedBase/chat/completions"
+                    }
+                    val req = Request.Builder()
+                        .url(endpoint)
+                        .addHeader("Authorization", "Bearer $key")
+                        .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                        .build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        val body = resp.body?.string().orEmpty()
+                        if (resp.isSuccessful) {
+                            Result.success("Verified ${resolvedProvider.label} key ($resolvedModel)!")
+                        } else {
+                            Result.failure(IllegalStateException(extractErrorMessage(body, resp.code)))
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException(e.localizedMessage ?: "Verification request failed"))
+        }
+    }
+
+    private fun extractErrorMessage(body: String, code: Int): String {
+        return try {
+            val json = JSONObject(body)
+            json.optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
+                ?: json.optString("message").takeIf { it.isNotBlank() }
+                ?: "HTTP $code"
+        } catch (_: Exception) {
+            "HTTP $code"
+        }
+    }
+
+    private fun bitmapToJpegBase64(bitmap: Bitmap): String {
+        val baos = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 75, baos)
+        return Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+    }
+
+    private fun extractJsonObject(rawText: String): String {
+        val trimmed = rawText.trim()
+        val start = trimmed.indexOf('{')
+        val end = trimmed.lastIndexOf('}')
+        return if (start >= 0 && end > start) {
+            trimmed.substring(start, end + 1)
+        } else {
+            trimmed
+        }
+    }
+
+    private fun parsePlanJson(rawText: String, sourceEngine: String): JarvisLlmPlan {
+        val jsonClean = extractJsonObject(rawText)
+        val root = JSONObject(jsonClean)
         val actionsJson = root.optJSONArray("actions")
         val actions = buildList {
             if (actionsJson != null) {
@@ -365,7 +614,7 @@ class JarvisLlmPlanner {
             actions = actions,
             spokenReply = reply,
             done = done,
-            rawJson = rawJson,
+            rawJson = jsonClean,
             sourceEngine = sourceEngine
         )
     }

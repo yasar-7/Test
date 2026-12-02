@@ -38,7 +38,7 @@ class CommandCoordinator(
         wakeEngineRef = engine
     }
 
-    suspend fun handleWakeAndListen() {
+    suspend fun handleWakeAndListen(trailingCommand: String = "") {
         pipelineMutex.withLock {
             val settings = prefsRepo.settings.first()
             wakeEngineRef?.setPausedForCommand(true)
@@ -49,10 +49,16 @@ class CommandCoordinator(
                     ttsManager.speakAndAwait("I hear you, boss", speechRate = settings.ttsRate)
                 }
 
+                // If user already spoke the command after "Hey Jarvis", run it right away!
+                if (trailingCommand.isNotBlank()) {
+                    executeCommandInternal(trailingCommand, settings)
+                    return
+                }
+
                 stateBus.setPhase(EnginePhase.LISTENING_COMMAND, "Listening for command...")
                 val speechResult = speechListener.listenOnce(
                     preferOffline = settings.preferOfflineSpeech,
-                    timeoutMs = 8500L,
+                    timeoutMs = 9500L,
                     onRmsLevel = { stateBus.setAudioLevel(it) }
                 )
 
@@ -64,7 +70,7 @@ class CommandCoordinator(
                         ttsManager.speakAndAwait("I didn't catch that, boss.", settings.ttsRate)
                     }
                     delay(1200L)
-                    restoreIdlePhase()
+                    restoreIdlePhase(settings)
                     return
                 }
 
@@ -89,7 +95,7 @@ class CommandCoordinator(
                 stateBus.setPhase(EnginePhase.LISTENING_COMMAND, "Listening for command...")
                 val speechResult = speechListener.listenOnce(
                     preferOffline = settings.preferOfflineSpeech,
-                    timeoutMs = 8500L,
+                    timeoutMs = 9500L,
                     onRmsLevel = { stateBus.setAudioLevel(it) }
                 )
 
@@ -98,7 +104,7 @@ class CommandCoordinator(
                     val err = speechResult.exceptionOrNull()?.message ?: "No speech detected."
                     stateBus.setPhase(EnginePhase.ERROR, err)
                     delay(1500L)
-                    restoreIdlePhase()
+                    restoreIdlePhase(settings)
                     return
                 }
 
@@ -138,7 +144,7 @@ class CommandCoordinator(
         var failureMessage: String? = null
         var engineUsed = ""
 
-        val maxSteps = settings.maxStepsPerCommand.coerceIn(1, 5)
+        val maxSteps = settings.maxStepsPerCommand.coerceIn(1, 8)
         for (step in 0 until maxSteps) {
             stateBus.setPhase(
                 EnginePhase.THINKING,
@@ -150,7 +156,6 @@ class CommandCoordinator(
                 ?: ScreenSnapshot(packageName = "accessibility_disabled", elements = emptyList())
             activePkg = snapshot.packageName
 
-            // Step 0 fast-path: Offline Small Intent Engine (0ms network, works offline & no key)
             val offlinePlan: JarvisLlmPlan? = if (step == 0 && (settings.offlineFirstMode || settings.offlineOnlyMode)) {
                 offlineEngine.tryParseOffline(command, snapshot)
             } else {
@@ -160,7 +165,7 @@ class CommandCoordinator(
             val plan: JarvisLlmPlan = if (offlinePlan != null) {
                 offlinePlan
             } else if (settings.offlineOnlyMode) {
-                failureMessage = "Offline mode couldn't match \"$command\". Try \"Open YouTube\", \"Call Mom\", \"Flashlight on\", \"Volume up\", or disable Offline-Only mode."
+                failureMessage = "Offline mode couldn't match \"$command\". Try \"Open YouTube\", \"Call Mom\", \"Flashlight on\", \"Volume up\", or switch off 100% Offline Mode."
                 break
             } else {
                 var fallbackBitmap: Bitmap? = null
@@ -175,13 +180,15 @@ class CommandCoordinator(
                     llmPlanner.planNextStep(
                         command = command,
                         screenPrompt = snapshot.toCompactPrompt(),
-                        installedAppsHint = appRepo.getTopAppHints(),
+                        installedAppsHint = appRepo.getTopAppHints(limit = 50),
                         stepIndex = step,
                         previousActionsSummary = allResults.joinToString("; ") {
                             "${it.action.action.wireName}(${it.action.target}) -> ${it.detail}"
                         },
+                        provider = settings.aiProvider,
                         customApiKey = settings.customGeminiApiKey,
                         customModelId = settings.customModelId,
+                        customBaseUrl = settings.customBaseUrl,
                         fallbackScreenshot = fallbackBitmap
                     )
                 } finally {
@@ -246,25 +253,26 @@ class CommandCoordinator(
                 ttsManager.speakAndAwait(failureMessage, settings.ttsRate)
             }
         } else {
-            val replyToSpeak = if (allResults.any { !it.success }) {
-                allResults.firstOrNull { !it.success }?.detail ?: finalReply
-            } else {
-                finalReply.ifBlank { "Done, boss." }
-            }
+            val statusMsg = allResults.firstOrNull { !it.success }?.detail
+                ?: allResults.lastOrNull()?.takeIf {
+                    it.action.action.wireName in setOf("device_status", "recall_notes", "read_screen")
+                }?.detail
+                ?: finalReply.ifBlank { "Done, boss." }
+
             stateBus.update {
                 it.copy(
-                    lastSpokenReply = replyToSpeak,
+                    lastSpokenReply = statusMsg,
                     lastRawJson = rawPlans.lastOrNull().orEmpty(),
                     lastEngineUsed = engineUsed,
                     lastExecutions = allResults.toList(),
                     usedScreenshotFallback = usedScreenshot,
-                    statusDetail = replyToSpeak
+                    statusDetail = statusMsg
                 )
             }
             if (settings.speakResponses) {
-                ttsManager.speakAndAwait(replyToSpeak, settings.ttsRate)
+                ttsManager.speakAndAwait(statusMsg, settings.ttsRate)
             }
-            restoreIdlePhase()
+            restoreIdlePhase(settings)
         }
 
         historyRepo.record(
@@ -281,11 +289,11 @@ class CommandCoordinator(
         )
     }
 
-    private fun restoreIdlePhase() {
+    private fun restoreIdlePhase(settings: JarvisSettings) {
         val running = stateBus.state.value.serviceRunning
         stateBus.setPhase(
             if (running) EnginePhase.WAKE_LISTENING else EnginePhase.STANDBY,
-            if (running) "Listening for \"Hey Jarvis\"" else "Wake engine paused"
+            if (running) "${settings.listeningMode.title} Mode • Listening for \"Hey Jarvis\"" else "Wake engine paused"
         )
     }
 }

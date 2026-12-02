@@ -2,6 +2,7 @@ package com.example.ui
 
 import android.Manifest
 import android.app.Application
+import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
@@ -14,7 +15,9 @@ import com.example.JarvisApplication
 import com.example.accessibility.JarvisAccessibilityService
 import com.example.data.local.AppPackageEntity
 import com.example.data.local.CommandLogEntity
+import com.example.data.prefs.AiProvider
 import com.example.data.prefs.JarvisSettings
+import com.example.data.prefs.ListeningMode
 import com.example.service.JarvisForegroundService
 import com.example.state.JarvisLiveState
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,7 +31,9 @@ data class SystemReadiness(
     val hasMicPermission: Boolean = false,
     val hasNotificationPermission: Boolean = true,
     val hasPhonePermissions: Boolean = false,
-    val accessibilityEnabled: Boolean = false
+    val accessibilityEnabled: Boolean = false,
+    val canWriteSettings: Boolean = false,
+    val hasDndPolicyAccess: Boolean = false
 )
 
 class JarvisViewModel(application: Application) : AndroidViewModel(application) {
@@ -79,12 +84,18 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         val contactsOk = ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_CONTACTS) ==
             PackageManager.PERMISSION_GRANTED
         val a11y = isAccessibilityEnabled(ctx) || JarvisAccessibilityService.instance != null
+        val writeSettings = Settings.System.canWrite(ctx)
+        val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        val dndAccess = nm?.isNotificationPolicyAccessGranted == true
+
         app.stateBus.setAccessibilityConnected(a11y)
         _readiness.value = SystemReadiness(
             hasMicPermission = mic,
             hasNotificationPermission = notif,
             hasPhonePermissions = callOk && contactsOk,
-            accessibilityEnabled = a11y
+            accessibilityEnabled = a11y,
+            canWriteSettings = writeSettings,
+            hasDndPolicyAccess = dndAccess
         )
     }
 
@@ -136,18 +147,39 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun saveAndVerifyApiKey(apiKey: String, modelId: String) {
-        val trimmed = apiKey.trim()
+    fun saveAndVerifyApiKey(
+        provider: AiProvider,
+        apiKey: String,
+        modelId: String,
+        baseUrl: String
+    ) {
+        val trimmedKey = apiKey.trim()
+        val trimmedModel = modelId.trim()
+        val trimmedBaseUrl = baseUrl.trim()
         viewModelScope.launch {
-            app.prefsRepo.setCustomGeminiApiKey(trimmed)
-            app.prefsRepo.setCustomModelId(modelId)
-            if (trimmed.isEmpty()) {
-                _apiKeyStatus.value = true to "Cleared custom API key. Using Firebase AI Logic."
+            val resolvedProvider = if (trimmedKey.isNotEmpty() && provider == AiProvider.AUTO) {
+                app.llmPlanner.resolveProvider(provider, trimmedKey, trimmedBaseUrl)
+            } else {
+                provider
+            }
+            app.prefsRepo.setAiConfig(
+                provider = resolvedProvider,
+                apiKey = trimmedKey,
+                modelId = trimmedModel,
+                baseUrl = trimmedBaseUrl
+            )
+            if (trimmedKey.isEmpty()) {
+                _apiKeyStatus.value = true to "Cleared custom API key. Using Firebase AI Logic + Offline Engine."
                 return@launch
             }
             _isVerifyingKey.value = true
             _apiKeyStatus.value = null
-            val res = app.llmPlanner.verifyApiKey(trimmed, modelId)
+            val res = app.llmPlanner.verifyApiKey(
+                provider = resolvedProvider,
+                apiKey = trimmedKey,
+                modelId = trimmedModel,
+                customBaseUrl = trimmedBaseUrl
+            )
             _isVerifyingKey.value = false
             _apiKeyStatus.value = res.fold(
                 onSuccess = { msg -> true to msg },
@@ -158,13 +190,34 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun clearCustomApiKey() {
         viewModelScope.launch {
-            app.prefsRepo.setCustomGeminiApiKey("")
+            app.prefsRepo.setAiConfig(
+                provider = AiProvider.AUTO,
+                apiKey = "",
+                modelId = "",
+                baseUrl = ""
+            )
             _apiKeyStatus.value = true to "Custom API key removed."
+        }
+    }
+
+    fun updateListeningMode(mode: ListeningMode) {
+        viewModelScope.launch {
+            app.prefsRepo.setListeningMode(mode)
+        }
+    }
+
+    fun updateAiProvider(provider: AiProvider) {
+        viewModelScope.launch {
+            app.prefsRepo.setAiProvider(provider)
         }
     }
 
     fun updateCustomModelId(modelId: String) {
         viewModelScope.launch { app.prefsRepo.setCustomModelId(modelId) }
+    }
+
+    fun updateCustomBaseUrl(baseUrl: String) {
+        viewModelScope.launch { app.prefsRepo.setCustomBaseUrl(baseUrl) }
     }
 
     fun updateOfflineFirstMode(enabled: Boolean) {
@@ -192,7 +245,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun updateMaxSteps(steps: Int) {
-        viewModelScope.launch { app.prefsRepo.setMaxSteps(steps) }
+        viewModelScope.launch { app.prefsRepo.setMaxSteps(steps.coerceIn(1, 8)) }
     }
 
     private fun isAccessibilityEnabled(context: Context): Boolean {

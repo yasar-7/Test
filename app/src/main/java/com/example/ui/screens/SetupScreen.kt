@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,9 +21,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.BatterySaver
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Brightness6
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DoNotDisturbOn
+import androidx.compose.material.icons.rounded.Hearing
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Mic
@@ -61,7 +65,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.example.data.prefs.AiProvider
 import com.example.data.prefs.JarvisSettings
+import com.example.data.prefs.ListeningMode
 import com.example.ui.SystemReadiness
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.ArcCyan
@@ -84,10 +90,13 @@ fun SetupScreen(
     isVerifyingKey: Boolean,
     onRequestPermissions: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
+    onOpenWriteSettings: () -> Unit,
+    onOpenDndSettings: () -> Unit,
     onOpenBatterySettings: () -> Unit,
-    onSaveAndVerifyApiKey: (String, String) -> Unit,
+    onSelectListeningMode: (ListeningMode) -> Unit,
+    onSaveAndVerifyApiKey: (AiProvider, String, String, String) -> Unit,
     onClearApiKey: () -> Unit,
-    onModelChange: (String) -> Unit,
+    onProviderChange: (AiProvider) -> Unit,
     onOfflineFirstChange: (Boolean) -> Unit,
     onOfflineOnlyChange: (Boolean) -> Unit,
     onWakeSensitivityChange: (Float) -> Unit,
@@ -97,12 +106,28 @@ fun SetupScreen(
     onMaxStepsChange: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var selectedProvider by rememberSaveable { mutableStateOf(settings.aiProvider) }
     var apiKeyDraft by rememberSaveable { mutableStateOf(settings.customGeminiApiKey) }
+    var modelDraft by rememberSaveable { mutableStateOf(settings.customModelId) }
+    var baseUrlDraft by rememberSaveable { mutableStateOf(settings.customBaseUrl) }
     var showApiKey by rememberSaveable { mutableStateOf(false) }
 
+    LaunchedEffect(settings.aiProvider) {
+        selectedProvider = settings.aiProvider
+    }
     LaunchedEffect(settings.customGeminiApiKey) {
         if (apiKeyDraft.isEmpty() && settings.customGeminiApiKey.isNotEmpty()) {
             apiKeyDraft = settings.customGeminiApiKey
+        }
+    }
+    LaunchedEffect(settings.customModelId) {
+        if (modelDraft.isEmpty() && settings.customModelId.isNotEmpty()) {
+            modelDraft = settings.customModelId
+        }
+    }
+    LaunchedEffect(settings.customBaseUrl) {
+        if (baseUrlDraft.isEmpty() && settings.customBaseUrl.isNotEmpty()) {
+            baseUrlDraft = settings.customBaseUrl
         }
     }
 
@@ -111,6 +136,18 @@ fun SetupScreen(
         val usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024)
         val maxMb = rt.maxMemory() / (1024 * 1024)
         usedMb to maxMb
+    }
+
+    val modelPresets = remember(selectedProvider) {
+        when (selectedProvider) {
+            AiProvider.GEMINI -> listOf("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro")
+            AiProvider.OPENAI -> listOf("gpt-4o-mini", "gpt-4o", "gpt-4.1-mini")
+            AiProvider.GROQ -> listOf("llama-3.3-70b-versatile", "llama-3.1-8b-instant")
+            AiProvider.OPENROUTER -> listOf("google/gemini-2.5-flash", "openai/gpt-4o-mini", "meta-llama/llama-3.3-70b-instruct")
+            AiProvider.ANTHROPIC -> listOf("claude-3-5-haiku-latest", "claude-3-7-sonnet-latest")
+            AiProvider.CUSTOM -> listOf("gpt-4o-mini", "llama3.2", "qwen2.5:7b")
+            AiProvider.AUTO -> listOf("auto", "gemini-2.5-flash", "gpt-4o-mini", "llama-3.3-70b-versatile")
+        }
     }
 
     Box(
@@ -131,12 +168,97 @@ fun SetupScreen(
                 color = MaterialTheme.colorScheme.onBackground
             )
             Text(
-                text = "Inject your Gemini API key for full phone automation, or run the built-in Offline Small Engine",
+                text = "Tune wake-word listening modes, plug in any AI API key, or run the built-in Offline Engine.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = TextSecondary
             )
 
-            // API Key Injection Card
+            // Listening Modes Card (Eco / Balanced / Pro)
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = PanelSurface),
+                border = BorderStroke(1.dp, ArcCyan.copy(alpha = 0.35f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.Hearing,
+                            contentDescription = null,
+                            tint = ArcCyan,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "WAKE LISTENING MODE",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = ArcCyan
+                        )
+                    }
+
+                    ListeningMode.entries.forEach { mode ->
+                        val selected = settings.listeningMode == mode
+                        val accent = when (mode) {
+                            ListeningMode.ECO -> EmeraldActive
+                            ListeningMode.BALANCED -> ArcCyan
+                            ListeningMode.PRO -> AmberWarning
+                        }
+                        Card(
+                            onClick = { onSelectListeningMode(mode) },
+                            shape = RoundedCornerShape(14.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (selected) accent.copy(alpha = 0.14f) else PanelElevated
+                            ),
+                            border = BorderStroke(1.dp, if (selected) accent else GlassBorder),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("setup_listening_mode_${mode.name.lowercase()}")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = when (mode) {
+                                        ListeningMode.ECO -> Icons.Rounded.BatterySaver
+                                        ListeningMode.BALANCED -> Icons.Rounded.Hearing
+                                        ListeningMode.PRO -> Icons.Rounded.Bolt
+                                    },
+                                    contentDescription = null,
+                                    tint = if (selected) accent else TextSecondary,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${mode.title} Mode",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = if (selected) accent else MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = mode.subtitle,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = TextSecondary
+                                    )
+                                }
+                                if (selected) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CheckCircle,
+                                        contentDescription = "Selected",
+                                        tint = accent,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Universal AI API Key Injection Card
             Card(
                 shape = RoundedCornerShape(20.dp),
                 colors = CardDefaults.cardColors(containerColor = PanelSurface),
@@ -153,24 +275,60 @@ fun SetupScreen(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "GEMINI API KEY INJECT",
+                            text = "UNIVERSAL AI API KEY",
                             style = MaterialTheme.typography.labelMedium,
                             color = ArcCyan
                         )
                     }
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Paste a Gemini API key from Google AI Studio to unlock full cloud reasoning and screen control directly on your phone.",
+                        text = "Paste any API key (Gemini, OpenAI, Groq, OpenRouter, Claude, or Custom OpenAI URL). Auto-Detect picks the provider from your key.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextSecondary
                     )
 
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // Provider Chips
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        AiProvider.entries.forEach { provider ->
+                            FilterChip(
+                                selected = selectedProvider == provider,
+                                onClick = {
+                                    selectedProvider = provider
+                                    onProviderChange(provider)
+                                    if (provider != AiProvider.AUTO && modelDraft.isBlank()) {
+                                        modelDraft = provider.defaultModel
+                                    }
+                                    if (provider == AiProvider.CUSTOM && baseUrlDraft.isBlank()) {
+                                        baseUrlDraft = provider.defaultBaseUrl
+                                    }
+                                },
+                                label = { Text(provider.label, style = MaterialTheme.typography.labelMedium) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = ArcCyan,
+                                    selectedLabelColor = VoidObsidian,
+                                    containerColor = PanelElevated,
+                                    labelColor = TextSecondary
+                                ),
+                                modifier = Modifier
+                                    .height(40.dp)
+                                    .testTag("provider_chip_${provider.name.lowercase()}")
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
 
                     OutlinedTextField(
                         value = apiKeyDraft,
                         onValueChange = { apiKeyDraft = it },
-                        label = { Text("Gemini API Key (AIza...)") },
+                        label = { Text("API Key (AIza..., sk-..., gsk_..., sk-or-..., sk-ant-...)") },
                         singleLine = true,
                         visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
                         trailingIcon = {
@@ -194,29 +352,71 @@ fun SetupScreen(
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .testTag("gemini_api_key_input")
+                            .testTag("universal_api_key_input")
                     )
 
                     Spacer(modifier = Modifier.height(10.dp))
 
+                    OutlinedTextField(
+                        value = modelDraft,
+                        onValueChange = { modelDraft = it },
+                        label = { Text("Model ID (leave blank for ${selectedProvider.defaultModel})") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = ArcCyan,
+                            unfocusedBorderColor = GlassBorder,
+                            focusedContainerColor = PanelElevated,
+                            unfocusedContainerColor = PanelElevated
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("model_id_input")
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        listOf("gemini-2.5-flash", "gemini-2.5-flash-lite").forEach { modelId ->
+                        modelPresets.forEach { preset ->
                             FilterChip(
-                                selected = settings.customModelId == modelId,
-                                onClick = { onModelChange(modelId) },
-                                label = { Text(modelId, style = MaterialTheme.typography.labelMedium) },
+                                selected = modelDraft.equals(preset, ignoreCase = true),
+                                onClick = { modelDraft = preset },
+                                label = { Text(preset, style = MaterialTheme.typography.labelMedium) },
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = ArcCyan,
                                     selectedLabelColor = VoidObsidian,
                                     containerColor = PanelElevated,
                                     labelColor = TextSecondary
                                 ),
-                                modifier = Modifier.height(40.dp)
+                                modifier = Modifier.height(38.dp)
                             )
                         }
+                    }
+
+                    if (selectedProvider == AiProvider.CUSTOM || baseUrlDraft.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        OutlinedTextField(
+                            value = baseUrlDraft,
+                            onValueChange = { baseUrlDraft = it },
+                            label = { Text("Custom OpenAI-Compatible Base URL") },
+                            placeholder = { Text("https://api.openai.com/v1") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = ArcCyan,
+                                unfocusedBorderColor = GlassBorder,
+                                focusedContainerColor = PanelElevated,
+                                unfocusedContainerColor = PanelElevated
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("custom_base_url_input")
+                        )
                     }
 
                     Spacer(modifier = Modifier.height(12.dp))
@@ -226,7 +426,9 @@ fun SetupScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Button(
-                            onClick = { onSaveAndVerifyApiKey(apiKeyDraft, settings.customModelId) },
+                            onClick = {
+                                onSaveAndVerifyApiKey(selectedProvider, apiKeyDraft, modelDraft, baseUrlDraft)
+                            },
                             enabled = !isVerifyingKey,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = ArcCyan,
@@ -254,6 +456,9 @@ fun SetupScreen(
                             OutlinedButton(
                                 onClick = {
                                     apiKeyDraft = ""
+                                    modelDraft = ""
+                                    baseUrlDraft = ""
+                                    selectedProvider = AiProvider.AUTO
                                     onClearApiKey()
                                 },
                                 border = BorderStroke(1.dp, CoralError.copy(alpha = 0.5f)),
@@ -295,7 +500,7 @@ fun SetupScreen(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "OFFLINE SMALL INTENT ENGINE",
+                            text = "OFFLINE SUPER ENGINE",
                             style = MaterialTheme.typography.labelMedium,
                             color = EmeraldActive
                         )
@@ -304,7 +509,7 @@ fun SetupScreen(
 
                     SettingToggleRow(
                         title = "Offline-First Fast Path",
-                        subtitle = "Run Open App, Call, SMS, Flashlight, Volume, Alarms & Scroll locally in <10ms",
+                        subtitle = "Chained commands, 50+ app aliases, Calls, WhatsApp, SMS, Maps, Brightness, Ringer, Alarms & Notes locally",
                         checked = settings.offlineFirstMode,
                         tag = "offline_first_switch",
                         onCheckedChange = onOfflineFirstChange
@@ -314,7 +519,7 @@ fun SetupScreen(
 
                     SettingToggleRow(
                         title = "100% Offline Mode",
-                        subtitle = "Disable cloud LLM and use only the local Small Engine",
+                        subtitle = "Run purely on the built-in Offline Engine without cloud calls",
                         checked = settings.offlineOnlyMode,
                         tag = "offline_only_switch",
                         onCheckedChange = onOfflineOnlyChange
@@ -322,7 +527,7 @@ fun SetupScreen(
                 }
             }
 
-            // Setup Checklist Card
+            // Full Phone Permissions Card
             Card(
                 shape = RoundedCornerShape(20.dp),
                 colors = CardDefaults.cardColors(containerColor = PanelSurface),
@@ -331,7 +536,7 @@ fun SetupScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "SYSTEM PERMISSIONS",
+                        text = "FULL PHONE PERMISSIONS",
                         style = MaterialTheme.typography.labelMedium,
                         color = ArcCyan
                     )
@@ -370,7 +575,7 @@ fun SetupScreen(
                     SetupActionRow(
                         title = "Jarvis Screen Control (Accessibility)",
                         subtitle = if (readiness.accessibilityEnabled) {
-                            "Connected • Reads node tree & performs gestures"
+                            "Connected • Tap, type, scroll, lock, screenshot & read screen"
                         } else {
                             "Tap to open Android Accessibility Settings"
                         },
@@ -383,8 +588,38 @@ fun SetupScreen(
                     Spacer(modifier = Modifier.height(10.dp))
 
                     SetupActionRow(
+                        title = "Modify System Settings (Brightness)",
+                        subtitle = if (readiness.canWriteSettings) {
+                            "Granted • Voice brightness control unlocked"
+                        } else {
+                            "Tap to allow Jarvis to adjust screen brightness"
+                        },
+                        icon = Icons.Rounded.Brightness6,
+                        completed = readiness.canWriteSettings,
+                        tag = "setup_write_settings_row",
+                        onClick = onOpenWriteSettings
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    SetupActionRow(
+                        title = "Do Not Disturb Access (Ringer Mode)",
+                        subtitle = if (readiness.hasDndPolicyAccess) {
+                            "Granted • Can toggle Silent, Vibrate & Ring modes"
+                        } else {
+                            "Tap to allow Jarvis to switch ringer & DND mode"
+                        },
+                        icon = Icons.Rounded.DoNotDisturbOn,
+                        completed = readiness.hasDndPolicyAccess,
+                        tag = "setup_dnd_settings_row",
+                        onClick = onOpenDndSettings
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    SetupActionRow(
                         title = "Screen-Off Battery Exemption",
-                        subtitle = "Set Jarvis to Unrestricted so wake word survives Doze",
+                        subtitle = "Set Jarvis to Unrestricted so Balanced/Pro wake works with screen off",
                         icon = Icons.Rounded.BatterySaver,
                         completed = false,
                         showStatusDot = false,
@@ -449,7 +684,7 @@ fun SetupScreen(
 
                     SettingToggleRow(
                         title = "Prefer On-Device SpeechRecognizer",
-                        subtitle = "Use offline speech packs when installed",
+                        subtitle = "Auto-falls back to online speech if offline voice pack is missing",
                         checked = settings.preferOfflineSpeech,
                         tag = "prefer_offline_speech_switch",
                         onCheckedChange = onPreferOfflineSpeechChange
@@ -483,8 +718,8 @@ fun SetupScreen(
                     Slider(
                         value = settings.maxStepsPerCommand.toFloat(),
                         onValueChange = { onMaxStepsChange(it.roundToInt()) },
-                        valueRange = 1f..5f,
-                        steps = 3,
+                        valueRange = 1f..8f,
+                        steps = 6,
                         colors = SliderDefaults.colors(
                             thumbColor = ArcCyan,
                             activeTrackColor = ArcCyan
@@ -494,7 +729,7 @@ fun SetupScreen(
                 }
             }
 
-            // 4GB RAM Telemetry Card
+            // Device Optimization Card
             Card(
                 shape = RoundedCornerShape(20.dp),
                 colors = CardDefaults.cardColors(containerColor = PanelSurface),
@@ -511,7 +746,7 @@ fun SetupScreen(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "4GB RAM OPTIMIZATION PROFILE",
+                            text = "RUNTIME PROFILE",
                             style = MaterialTheme.typography.labelMedium,
                             color = EmeraldActive
                         )
@@ -519,9 +754,9 @@ fun SetupScreen(
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
                         text = "Heap Usage: ${memStats.first} MB / ${memStats.second} MB max\n" +
-                            "Audio Buffer: 1 KB (16kHz mono 512-sample VAD)\n" +
+                            "Active Wake Engine: ${settings.listeningMode.title} Mode\n" +
                             "Node Tree Budget: 65 clickable nodes max • $cachedAppCount apps cached\n" +
-                            "Screenshots: Disabled unless node tree is empty",
+                            "Screenshots: Used only when node tree is empty",
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextSecondary
                     )

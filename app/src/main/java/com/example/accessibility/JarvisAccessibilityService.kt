@@ -46,8 +46,7 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Keep event handling ultra-lightweight for 4GB RAM smoothness;
-        // on-demand tree snapshots are captured when commands run or in Inspector.
+        // Keep event handling lightweight; on-demand tree snapshots run on command.
     }
 
     override fun onInterrupt() {
@@ -272,13 +271,58 @@ class JarvisAccessibilityService : AccessibilityService() {
                 ActionExecutionResult(planned, ok, if (ok) "Returned home" else "Home action failed")
             }
 
+            JarvisActionType.RECENT_APPS -> {
+                val ok = performGlobalAction(GLOBAL_ACTION_RECENTS)
+                ActionExecutionResult(planned, ok, if (ok) "Opened recent apps" else "Recents failed")
+            }
+
+            JarvisActionType.OPEN_NOTIFICATIONS -> {
+                val ok = performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+                ActionExecutionResult(planned, ok, if (ok) "Opened notifications" else "Notifications failed")
+            }
+
+            JarvisActionType.OPEN_QUICK_SETTINGS -> {
+                val ok = performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+                ActionExecutionResult(planned, ok, if (ok) "Opened quick settings" else "Quick settings failed")
+            }
+
+            JarvisActionType.TAKE_SCREENSHOT -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val ok = performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
+                    ActionExecutionResult(planned, ok, if (ok) "Captured screenshot" else "Screenshot failed")
+                } else {
+                    ActionExecutionResult(planned, false, "Screenshot action requires Android 9+")
+                }
+            }
+
+            JarvisActionType.LOCK_SCREEN -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val ok = performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+                    ActionExecutionResult(planned, ok, if (ok) "Locked screen" else "Lock screen failed")
+                } else {
+                    ActionExecutionResult(planned, false, "Lock screen action requires Android 9+")
+                }
+            }
+
+            JarvisActionType.READ_SCREEN -> {
+                val summary = if (snapshot.elements.isEmpty()) {
+                    "The screen appears empty or unreadable."
+                } else {
+                    val items = snapshot.elements.take(8).joinToString(", ") { it.label }
+                    "On ${snapshot.packageName.substringAfterLast('.')}, I see: $items"
+                }
+                ActionExecutionResult(planned, true, summary)
+            }
+
             JarvisActionType.WAIT -> {
                 val ms = planned.text.toLongOrNull()?.coerceIn(300L, 3000L) ?: 1000L
                 delay(ms)
                 ActionExecutionResult(planned, true, "Waited ${ms}ms")
             }
 
-            JarvisActionType.CLICK -> performClick(planned, snapshot)
+            JarvisActionType.CLICK -> performClick(planned, snapshot, longPress = false)
+
+            JarvisActionType.LONG_CLICK -> performClick(planned, snapshot, longPress = true)
 
             JarvisActionType.TYPE -> performType(planned, snapshot)
 
@@ -294,7 +338,8 @@ class JarvisAccessibilityService : AccessibilityService() {
 
     private suspend fun performClick(
         planned: JarvisPlannedAction,
-        snapshot: ScreenSnapshot
+        snapshot: ScreenSnapshot,
+        longPress: Boolean
     ): ActionExecutionResult {
         val targetNode = resolveCompactNode(planned.target, snapshot)
         if (targetNode == null) {
@@ -304,13 +349,18 @@ class JarvisAccessibilityService : AccessibilityService() {
         val liveRoot = rootInActiveWindow
         val liveMatch = liveRoot?.let { findLiveNodeMatching(it, targetNode) }
         var clickedByNode = false
+        val nodeAction = if (longPress) {
+            AccessibilityNodeInfo.ACTION_LONG_CLICK
+        } else {
+            AccessibilityNodeInfo.ACTION_CLICK
+        }
         if (liveMatch != null) {
-            clickedByNode = liveMatch.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            clickedByNode = liveMatch.performAction(nodeAction)
             if (!clickedByNode) {
                 var parent = liveMatch.parent
                 while (parent != null && !clickedByNode) {
-                    if (parent.isClickable) {
-                        clickedByNode = parent.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    if (parent.isClickable || (longPress && parent.isLongClickable)) {
+                        clickedByNode = parent.performAction(nodeAction)
                     }
                     val nextParent = parent.parent
                     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
@@ -331,12 +381,13 @@ class JarvisAccessibilityService : AccessibilityService() {
         }
 
         if (clickedByNode) {
-            return ActionExecutionResult(planned, true, "Clicked \"${targetNode.label}\"")
+            val verb = if (longPress) "Long-pressed" else "Clicked"
+            return ActionExecutionResult(planned, true, "$verb \"${targetNode.label}\"")
         }
 
         val cx = targetNode.bounds.centerX().toFloat().coerceAtLeast(1f)
         val cy = targetNode.bounds.centerY().toFloat().coerceAtLeast(1f)
-        val gestureOk = dispatchTap(cx, cy)
+        val gestureOk = dispatchTap(cx, cy, durationMs = if (longPress) 650L else 55L)
         return ActionExecutionResult(
             planned,
             gestureOk,
@@ -498,10 +549,10 @@ class JarvisAccessibilityService : AccessibilityService() {
         return null
     }
 
-    private suspend fun dispatchTap(x: Float, y: Float): Boolean =
+    private suspend fun dispatchTap(x: Float, y: Float, durationMs: Long = 55L): Boolean =
         suspendCancellableCoroutine { cont ->
             val path = Path().apply { moveTo(x, y) }
-            val stroke = GestureDescription.StrokeDescription(path, 0L, 55L)
+            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
             val gesture = GestureDescription.Builder().addStroke(stroke).build()
             val dispatched = dispatchGesture(
                 gesture,

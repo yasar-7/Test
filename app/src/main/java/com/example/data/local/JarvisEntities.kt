@@ -24,3 +24,10 @@ data class CommandLogEntity(
     val usedScreenshot: Boolean = false,
     val errorMessage: String? = null
 )
+
+@Entity(tableName = "memory_notes")
+data class MemoryNoteEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val content: String,
+    val createdAt: Long = System.currentTimeMillis()
+)

@@ -23,9 +23,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AccessibilityNew
+import androidx.compose.material.icons.rounded.BatterySaver
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Hearing
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsActive
@@ -61,6 +64,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.prefs.JarvisSettings
+import com.example.data.prefs.ListeningMode
 import com.example.state.EnginePhase
 import com.example.state.JarvisLiveState
 import com.example.ui.SystemReadiness
@@ -85,6 +89,7 @@ fun ConsoleScreen(
     onToggleWakeService: () -> Unit,
     onTriggerVoiceCommand: () -> Unit,
     onSubmitTextCommand: (String) -> Unit,
+    onSelectListeningMode: (ListeningMode) -> Unit,
     onRequestPermissions: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onOpenEngineSettings: () -> Unit,
@@ -94,9 +99,13 @@ fun ConsoleScreen(
     val keyboard = LocalSoftwareKeyboardController.current
 
     val engineSubtitle = when {
-        settings.offlineOnlyMode -> "Offline Small Engine Only • $cachedAppCount apps"
-        settings.customGeminiApiKey.isNotBlank() -> "Offline + Key (${settings.customModelId}) • $cachedAppCount apps"
-        else -> "Offline + Firebase AI • $cachedAppCount apps"
+        settings.offlineOnlyMode -> "${settings.listeningMode.title} Mode • Offline Engine • $cachedAppCount apps"
+        settings.customGeminiApiKey.isNotBlank() -> {
+            val providerName = settings.aiProvider.label
+            val modelText = settings.customModelId.ifBlank { settings.aiProvider.defaultModel }
+            "${settings.listeningMode.title} Mode • $providerName ($modelText)"
+        }
+        else -> "${settings.listeningMode.title} Mode • Offline + Firebase AI • $cachedAppCount apps"
     }
 
     Box(
@@ -140,6 +149,14 @@ fun ConsoleScreen(
 
             Spacer(modifier = Modifier.height(14.dp))
 
+            // Listening Mode Quick Selector (Eco / Balanced / Pro)
+            ListeningModeSelectorRow(
+                selectedMode = settings.listeningMode,
+                onSelectMode = onSelectListeningMode
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
             // Readiness Chips
             Row(
                 modifier = Modifier
@@ -162,7 +179,7 @@ fun ConsoleScreen(
                     onClick = onRequestPermissions
                 )
                 ReadinessChip(
-                    label = if (settings.customGeminiApiKey.isNotBlank()) "API Key Set" else "Inject API Key",
+                    label = if (settings.customGeminiApiKey.isNotBlank()) "${settings.aiProvider.label} Key" else "Add API Key",
                     ok = settings.customGeminiApiKey.isNotBlank(),
                     icon = Icons.Rounded.Key,
                     tag = "readiness_apikey_chip",
@@ -352,8 +369,9 @@ fun ConsoleScreen(
             ) {
                 listOf(
                     "Open YouTube",
-                    "Open Settings",
                     "Flashlight on",
+                    "Battery level",
+                    "Open Settings",
                     "Volume up",
                     "Scroll down",
                     "What is on my screen?"
@@ -381,6 +399,75 @@ fun ConsoleScreen(
             }
 
             Spacer(modifier = Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+private fun ListeningModeSelectorRow(
+    selectedMode: ListeningMode,
+    onSelectMode: (ListeningMode) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        ListeningMode.entries.forEach { mode ->
+            val selected = mode == selectedMode
+            val accent = when (mode) {
+                ListeningMode.ECO -> EmeraldActive
+                ListeningMode.BALANCED -> ArcCyan
+                ListeningMode.PRO -> AmberWarning
+            }
+            val icon = when (mode) {
+                ListeningMode.ECO -> Icons.Rounded.BatterySaver
+                ListeningMode.BALANCED -> Icons.Rounded.Hearing
+                ListeningMode.PRO -> Icons.Rounded.Bolt
+            }
+            val caption = when (mode) {
+                ListeningMode.ECO -> "Low-End"
+                ListeningMode.BALANCED -> "Screen-Off"
+                ListeningMode.PRO -> "Max Sharp"
+            }
+
+            Surface(
+                onClick = { onSelectMode(mode) },
+                shape = RoundedCornerShape(14.dp),
+                color = if (selected) accent.copy(alpha = 0.16f) else PanelSurface,
+                border = BorderStroke(1.dp, if (selected) accent else GlassBorder),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(54.dp)
+                    .testTag("listening_mode_${mode.name.lowercase()}")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = "${mode.title} listening mode",
+                        tint = if (selected) accent else TextMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Column {
+                        Text(
+                            text = mode.title,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (selected) accent else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1
+                        )
+                        Text(
+                            text = caption,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (selected) accent.copy(alpha = 0.9f) else TextMuted,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
         }
     }
 }

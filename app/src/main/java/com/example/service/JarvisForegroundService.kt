@@ -15,13 +15,13 @@ import androidx.core.app.NotificationCompat
 import com.example.JarvisApplication
 import com.example.MainActivity
 import com.example.R
+import com.example.data.prefs.ListeningMode
 import com.example.voice.SpeechCommandListener
 import com.example.voice.WakeWordEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 class JarvisForegroundService : Service() {
@@ -50,7 +50,17 @@ class JarvisForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var wakeEngine: WakeWordEngine? = null
-    private var currentSensitivity = 0.55f
+
+    @Volatile
+    private var currentMode = ListeningMode.BALANCED
+
+    @Volatile
+    private var currentSensitivity = 0.65f
+
+    @Volatile
+    private var currentPreferOffline = false
+
+    private var persistentWakeLock: PowerManager.WakeLock? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -61,6 +71,7 @@ class JarvisForegroundService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 stopWakeEngine()
+                releasePersistentWakeLock()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
@@ -85,7 +96,7 @@ class JarvisForegroundService : Service() {
     }
 
     private fun ensureForegroundStarted() {
-        val notification = buildNotification("Listening for \"Hey Jarvis\"")
+        val notification = buildNotification("${currentMode.title} Mode • Listening for \"Hey Jarvis\"")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -103,7 +114,24 @@ class JarvisForegroundService : Service() {
 
         serviceScope.launch {
             app.prefsRepo.settings.collect { settings ->
+                currentMode = settings.listeningMode
                 currentSensitivity = settings.wakeSensitivity
+                currentPreferOffline = settings.preferOfflineSpeech
+
+                // Hold partial WakeLock in Balanced/Pro modes so screen-off listening stays sharp
+                if (settings.listeningMode == ListeningMode.BALANCED ||
+                    settings.listeningMode == ListeningMode.PRO
+                ) {
+                    acquirePersistentWakeLock()
+                } else {
+                    releasePersistentWakeLock()
+                }
+
+                val nm = getSystemService(NotificationManager::class.java)
+                nm?.notify(
+                    NOTIFICATION_ID,
+                    buildNotification("${settings.listeningMode.title} Mode • Listening for \"Hey Jarvis\"")
+                )
             }
         }
 
@@ -113,10 +141,12 @@ class JarvisForegroundService : Service() {
                 context = applicationContext,
                 stateBus = app.stateBus,
                 speechListener = listener,
+                modeProvider = { currentMode },
                 sensitivityProvider = { currentSensitivity },
-                onWakeDetected = {
+                preferOfflineProvider = { currentPreferOffline },
+                onWakeDetected = { trailingCmd ->
                     withTimedWakeLock {
-                        app.commandCoordinator.handleWakeAndListen()
+                        app.commandCoordinator.handleWakeAndListen(trailingCmd)
                     }
                 }
             )
@@ -131,6 +161,29 @@ class JarvisForegroundService : Service() {
         wakeEngine = null
         app?.commandCoordinator?.attachWakeEngine(null)
         app?.stateBus?.setServiceRunning(false)
+    }
+
+    private fun acquirePersistentWakeLock() {
+        if (persistentWakeLock?.isHeld == true) return
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+        persistentWakeLock = pm.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            "Jarvis::ScreenOffListeningLock"
+        ).apply {
+            setReferenceCounted(false)
+            acquire(8 * 60 * 60 * 1000L) // Up to 8h cap while user keeps service running
+        }
+    }
+
+    private fun releasePersistentWakeLock() {
+        try {
+            if (persistentWakeLock?.isHeld == true) {
+                persistentWakeLock?.release()
+            }
+        } catch (_: Exception) {
+        } finally {
+            persistentWakeLock = null
+        }
     }
 
     private suspend fun withTimedWakeLock(block: suspend () -> Unit) {
@@ -201,6 +254,7 @@ class JarvisForegroundService : Service() {
 
     override fun onDestroy() {
         stopWakeEngine()
+        releasePersistentWakeLock()
         serviceScope.cancel()
         super.onDestroy()
     }

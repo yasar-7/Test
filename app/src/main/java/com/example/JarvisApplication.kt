@@ -31,7 +31,7 @@ class JarvisApplication : Application() {
     val ttsManager: JarvisTtsManager by lazy { JarvisTtsManager(this) }
 
     val deviceExecutor: DeviceActionExecutor by lazy {
-        DeviceActionExecutor(this, appPackageRepo)
+        DeviceActionExecutor(this, appPackageRepo, database.memoryNoteDao())
     }
 
     val offlineEngine: OfflineCommandEngine by lazy {

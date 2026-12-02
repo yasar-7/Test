@@ -1,6 +1,7 @@
 package com.example.device
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -8,22 +9,30 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
+import android.os.BatteryManager
 import android.provider.AlarmClock
 import android.provider.ContactsContract
+import android.provider.MediaStore
 import android.provider.Settings
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import com.example.ai.ActionExecutionResult
 import com.example.ai.JarvisActionType
 import com.example.ai.JarvisPlannedAction
+import com.example.data.local.MemoryNoteDao
+import com.example.data.local.MemoryNoteEntity
 import com.example.data.repo.AppPackageRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class DeviceActionExecutor(
     private val context: Context,
-    private val appRepo: AppPackageRepository
+    private val appRepo: AppPackageRepository,
+    private val memoryDao: MemoryNoteDao
 ) {
     @Volatile
     private var torchEnabled = false
@@ -32,13 +41,21 @@ class DeviceActionExecutor(
         JarvisActionType.OPEN_APP,
         JarvisActionType.CALL,
         JarvisActionType.SEND_SMS,
+        JarvisActionType.SEND_WHATSAPP,
         JarvisActionType.SEARCH_WEB,
+        JarvisActionType.NAVIGATE_MAPS,
+        JarvisActionType.OPEN_CAMERA,
         JarvisActionType.FLASHLIGHT,
         JarvisActionType.VOLUME,
+        JarvisActionType.BRIGHTNESS,
+        JarvisActionType.RINGER_MODE,
         JarvisActionType.MEDIA,
         JarvisActionType.SET_ALARM,
         JarvisActionType.SET_TIMER,
-        JarvisActionType.OPEN_SETTINGS -> true
+        JarvisActionType.OPEN_SETTINGS,
+        JarvisActionType.REMEMBER_NOTE,
+        JarvisActionType.RECALL_NOTES,
+        JarvisActionType.DEVICE_STATUS -> true
         else -> false
     }
 
@@ -52,13 +69,21 @@ class DeviceActionExecutor(
 
             JarvisActionType.CALL -> placeCall(action)
             JarvisActionType.SEND_SMS -> sendSms(action)
+            JarvisActionType.SEND_WHATSAPP -> sendWhatsApp(action)
             JarvisActionType.SEARCH_WEB -> searchWebOrYouTube(action)
+            JarvisActionType.NAVIGATE_MAPS -> navigateMaps(action)
+            JarvisActionType.OPEN_CAMERA -> openCamera(action)
             JarvisActionType.FLASHLIGHT -> toggleFlashlight(action)
             JarvisActionType.VOLUME -> adjustVolume(action)
+            JarvisActionType.BRIGHTNESS -> adjustBrightness(action)
+            JarvisActionType.RINGER_MODE -> setRingerMode(action)
             JarvisActionType.MEDIA -> controlMedia(action)
             JarvisActionType.SET_ALARM -> setAlarm(action)
             JarvisActionType.SET_TIMER -> setTimer(action)
             JarvisActionType.OPEN_SETTINGS -> openSystemSettings(action)
+            JarvisActionType.REMEMBER_NOTE -> rememberNote(action)
+            JarvisActionType.RECALL_NOTES -> recallNotes(action)
+            JarvisActionType.DEVICE_STATUS -> getDeviceStatus(action)
             else -> ActionExecutionResult(action, false, "Unsupported direct device action")
         }
     }
@@ -77,7 +102,7 @@ class DeviceActionExecutor(
             return ActionExecutionResult(
                 action,
                 false,
-                "Could not find a phone number for \"$rawTarget\""
+                "Could not find a phone number for \"$rawTarget\". Grant Contacts permission or speak the digits."
             )
         }
 
@@ -126,6 +151,29 @@ class DeviceActionExecutor(
         }
     }
 
+    private suspend fun sendWhatsApp(action: JarvisPlannedAction): ActionExecutionResult {
+        val rawTarget = action.target.trim()
+        val msg = action.text.trim()
+        val resolved = if (rawTarget.isNotBlank()) resolvePhoneNumber(rawTarget) else ("" to "")
+        val digits = resolved.first.filter { it.isDigit() || it == '+' }.removePrefix("+")
+
+        val url = if (digits.isNotBlank()) {
+            "https://wa.me/$digits?text=${URLEncoder.encode(msg, "UTF-8")}"
+        } else {
+            "https://wa.me/?text=${URLEncoder.encode(msg, "UTF-8")}"
+        }
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            context.startActivity(intent)
+            val who = resolved.second.ifBlank { rawTarget.ifBlank { "WhatsApp" } }
+            ActionExecutionResult(action, true, "Opened WhatsApp message for $who")
+        } catch (e: Exception) {
+            ActionExecutionResult(action, false, "WhatsApp failed: ${e.localizedMessage}")
+        }
+    }
+
     private fun searchWebOrYouTube(action: JarvisPlannedAction): ActionExecutionResult {
         val engine = action.target.trim().lowercase()
         val query = action.text.ifBlank { action.target }.trim()
@@ -149,6 +197,39 @@ class DeviceActionExecutor(
             ActionExecutionResult(action, true, "Opened search for \"$query\"")
         } catch (e: Exception) {
             ActionExecutionResult(action, false, "Search failed: ${e.localizedMessage}")
+        }
+    }
+
+    private fun navigateMaps(action: JarvisPlannedAction): ActionExecutionResult {
+        val dest = action.target.ifBlank { action.text }.trim()
+        if (dest.isBlank()) return ActionExecutionResult(action, false, "No destination provided")
+        val uri = Uri.parse("geo:0,0?q=${Uri.encode(dest)}")
+        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            context.startActivity(intent)
+            ActionExecutionResult(action, true, "Opening maps for \"$dest\"")
+        } catch (e: Exception) {
+            ActionExecutionResult(action, false, "Maps unavailable: ${e.localizedMessage}")
+        }
+    }
+
+    private fun openCamera(action: JarvisPlannedAction): ActionExecutionResult {
+        val mode = action.target.ifBlank { action.text }.lowercase()
+        val intentAction = if (mode.contains("video") || mode.contains("record")) {
+            MediaStore.INTENT_ACTION_VIDEO_CAMERA
+        } else {
+            MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA
+        }
+        val intent = Intent(intentAction).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            context.startActivity(intent)
+            ActionExecutionResult(action, true, "Opened camera")
+        } catch (e: Exception) {
+            ActionExecutionResult(action, false, "Camera error: ${e.localizedMessage}")
         }
     }
 
@@ -183,31 +264,117 @@ class DeviceActionExecutor(
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             ?: return ActionExecutionResult(action, false, "AudioManager unavailable")
         val mode = action.target.ifBlank { action.text }.lowercase()
+        val stream = when {
+            mode.contains("ring") -> AudioManager.STREAM_RING
+            mode.contains("alarm") -> AudioManager.STREAM_ALARM
+            else -> AudioManager.STREAM_MUSIC
+        }
         return try {
             when {
-                mode.contains("up") || mode.contains("increase") || mode.contains("louder") -> {
-                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
-                    ActionExecutionResult(action, true, "Increased media volume")
+                mode.contains("max") || mode.contains("full") -> {
+                    val max = am.getStreamMaxVolume(stream)
+                    am.setStreamVolume(stream, max, AudioManager.FLAG_SHOW_UI)
+                    ActionExecutionResult(action, true, "Set volume to maximum")
                 }
-                mode.contains("down") || mode.contains("decrease") || mode.contains("quieter") -> {
-                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
-                    ActionExecutionResult(action, true, "Lowered media volume")
+                mode.contains("up") || mode.contains("increase") || mode.contains("louder") -> {
+                    am.adjustStreamVolume(stream, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                    ActionExecutionResult(action, true, "Increased volume")
+                }
+                mode.contains("down") || mode.contains("decrease") || mode.contains("lower") -> {
+                    am.adjustStreamVolume(stream, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                    ActionExecutionResult(action, true, "Lowered volume")
                 }
                 mode.contains("unmute") -> {
-                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI)
+                    am.adjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI)
                     ActionExecutionResult(action, true, "Unmuted volume")
                 }
                 mode.contains("mute") || mode.contains("silent") -> {
-                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI)
+                    am.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI)
                     ActionExecutionResult(action, true, "Muted volume")
                 }
                 else -> {
-                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_SAME, AudioManager.FLAG_SHOW_UI)
+                    am.adjustStreamVolume(stream, AudioManager.ADJUST_SAME, AudioManager.FLAG_SHOW_UI)
                     ActionExecutionResult(action, true, "Showed volume slider")
                 }
             }
         } catch (e: Exception) {
             ActionExecutionResult(action, false, "Volume error: ${e.localizedMessage}")
+        }
+    }
+
+    private fun adjustBrightness(action: JarvisPlannedAction): ActionExecutionResult {
+        if (!Settings.System.canWrite(context)) {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                Uri.parse("package:${context.packageName}")
+            ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+            context.startActivity(intent)
+            return ActionExecutionResult(
+                action,
+                false,
+                "Grant Modify System Settings permission for Jarvis to change brightness"
+            )
+        }
+        val mode = action.target.ifBlank { action.text }.lowercase()
+        return try {
+            val current = Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+            val pct = Regex("(\\d{1,3})").find(mode)?.groupValues?.get(1)?.toIntOrNull()
+            val next = when {
+                pct != null -> ((pct.coerceIn(5, 100) / 100f) * 255).toInt()
+                mode.contains("max") || mode.contains("full") -> 255
+                mode.contains("min") || mode.contains("low") -> 20
+                mode.contains("up") || mode.contains("increase") || mode.contains("brighter") ->
+                    (current + 55).coerceAtMost(255)
+                mode.contains("down") || mode.contains("decrease") || mode.contains("dim") ->
+                    (current - 55).coerceAtLeast(15)
+                else -> 150
+            }
+            Settings.System.putInt(
+                context.contentResolver,
+                Settings.System.SCREEN_BRIGHTNESS_MODE,
+                Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
+            )
+            Settings.System.putInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, next)
+            val levelPct = ((next / 255f) * 100).toInt()
+            ActionExecutionResult(action, true, "Set brightness to $levelPct%")
+        } catch (e: Exception) {
+            ActionExecutionResult(action, false, "Brightness error: ${e.localizedMessage}")
+        }
+    }
+
+    private fun setRingerMode(action: JarvisPlannedAction): ActionExecutionResult {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            ?: return ActionExecutionResult(action, false, "AudioManager unavailable")
+        if (nm != null && !nm.isNotificationPolicyAccessGranted) {
+            val intent = Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            return ActionExecutionResult(
+                action,
+                false,
+                "Grant Do Not Disturb access to Jarvis to change ringer mode"
+            )
+        }
+        val mode = action.target.ifBlank { action.text }.lowercase()
+        return try {
+            when {
+                mode.contains("silent") || mode.contains("dnd") -> {
+                    am.ringerMode = AudioManager.RINGER_MODE_SILENT
+                    ActionExecutionResult(action, true, "Phone set to silent")
+                }
+                mode.contains("vibrate") -> {
+                    am.ringerMode = AudioManager.RINGER_MODE_VIBRATE
+                    ActionExecutionResult(action, true, "Phone set to vibrate")
+                }
+                else -> {
+                    am.ringerMode = AudioManager.RINGER_MODE_NORMAL
+                    ActionExecutionResult(action, true, "Phone ringer set to normal")
+                }
+            }
+        } catch (e: Exception) {
+            ActionExecutionResult(action, false, "Ringer error: ${e.localizedMessage}")
         }
     }
 
@@ -276,6 +443,8 @@ class DeviceActionExecutor(
             section.contains("app") -> Settings.ACTION_APPLICATION_SETTINGS
             section.contains("battery") -> Settings.ACTION_BATTERY_SAVER_SETTINGS
             section.contains("location") -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
+            section.contains("mobile") || section.contains("data") || section.contains("network") ->
+                Settings.ACTION_WIRELESS_SETTINGS
             else -> Settings.ACTION_SETTINGS
         }
         val intent = Intent(settingsAction).apply {
@@ -287,6 +456,43 @@ class DeviceActionExecutor(
         } catch (e: Exception) {
             ActionExecutionResult(action, false, "Could not open settings: ${e.localizedMessage}")
         }
+    }
+
+    private suspend fun rememberNote(action: JarvisPlannedAction): ActionExecutionResult =
+        withContext(Dispatchers.IO) {
+            val content = action.text.ifBlank { action.target }.trim()
+            if (content.isBlank()) {
+                return@withContext ActionExecutionResult(action, false, "Nothing to remember")
+            }
+            memoryDao.insert(MemoryNoteEntity(content = content))
+            ActionExecutionResult(action, true, "Remembered: \"$content\"")
+        }
+
+    private suspend fun recallNotes(action: JarvisPlannedAction): ActionExecutionResult =
+        withContext(Dispatchers.IO) {
+            val notes = memoryDao.getRecentOnce()
+            if (notes.isEmpty()) {
+                ActionExecutionResult(action, true, "You haven't saved any notes yet, boss.")
+            } else {
+                val summary = notes.take(3).joinToString("; ") { it.content }
+                ActionExecutionResult(action, true, "Here is what you saved: $summary")
+            }
+        }
+
+    private fun getDeviceStatus(action: JarvisPlannedAction): ActionExecutionResult {
+        val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+        val batteryPct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+        val timeStr = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
+        val dateStr = SimpleDateFormat("EEEE, MMM d", Locale.getDefault()).format(Date())
+        val query = action.target.ifBlank { action.text }.lowercase()
+        val msg = when {
+            query.contains("battery") && batteryPct >= 0 -> "Battery is at $batteryPct%"
+            query.contains("date") || query.contains("day") -> "Today is $dateStr"
+            query.contains("time") -> "It is $timeStr"
+            batteryPct >= 0 -> "It is $timeStr on $dateStr, and battery is at $batteryPct%"
+            else -> "It is $timeStr on $dateStr"
+        }
+        return ActionExecutionResult(action, true, msg)
     }
 
     private suspend fun resolvePhoneNumber(query: String): Pair<String, String> =

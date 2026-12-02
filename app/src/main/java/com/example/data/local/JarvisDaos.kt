@@ -38,3 +38,15 @@ interface CommandLogDao {
     @Query("DELETE FROM command_logs")
     suspend fun clearAll()
 }
+
+@Dao
+interface MemoryNoteDao {
+    @Query("SELECT * FROM memory_notes ORDER BY createdAt DESC LIMIT 30")
+    suspend fun getRecentOnce(): List<MemoryNoteEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(note: MemoryNoteEntity)
+
+    @Query("DELETE FROM memory_notes")
+    suspend fun clearAll()
+}

@@ -6,13 +6,14 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 
 @Database(
-    entities = [AppPackageEntity::class, CommandLogEntity::class],
-    version = 1,
+    entities = [AppPackageEntity::class, CommandLogEntity::class, MemoryNoteEntity::class],
+    version = 2,
     exportSchema = false
 )
 abstract class JarvisDatabase : RoomDatabase() {
     abstract fun appPackageDao(): AppPackageDao
     abstract fun commandLogDao(): CommandLogDao
+    abstract fun memoryNoteDao(): MemoryNoteDao
 
     companion object {
         @Volatile
@@ -24,7 +25,10 @@ abstract class JarvisDatabase : RoomDatabase() {
                     context.applicationContext,
                     JarvisDatabase::class.java,
                     "jarvis_local.db"
-                ).build().also { INSTANCE = it }
+                )
+                    .fallbackToDestructiveMigration(dropAllTables = true)
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }

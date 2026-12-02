@@ -8,10 +8,13 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.example.data.prefs.ListeningMode
+import com.example.state.EnginePhase
 import com.example.state.JarvisStateBus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -20,16 +23,19 @@ import kotlin.math.sqrt
 private const val TAG = "WakeWordEngine"
 
 /**
- * Ultra-lightweight offline Voice Activity Detector (16kHz mono, 1KB buffer)
- * paired with offline SpeechRecognizer phrase verification for "Hey Jarvis".
- * Keeps RAM footprint under ~250KB so 4GB RAM devices remain responsive.
+ * Tri-mode Wake Word Engine:
+ * - ECO: Low-end devices. Ultra-light 1KB AudioRecord VAD + fast 2-frame onset + SpeechRecognizer check.
+ * - BALANCED: Sharp screen-off listening. VAD triggers a 35-second hot continuous SpeechRecognizer window.
+ * - PRO: Ultra-sharp always-hot continuous SpeechRecognizer with instant partial-result wake trigger.
  */
 class WakeWordEngine(
     private val context: Context,
     private val stateBus: JarvisStateBus,
     private val speechListener: SpeechCommandListener,
+    private val modeProvider: () -> ListeningMode,
     private val sensitivityProvider: () -> Float,
-    private val onWakeDetected: suspend () -> Unit
+    private val preferOfflineProvider: () -> Boolean,
+    private val onWakeDetected: suspend (trailingCommand: String) -> Unit
 ) {
     private val sampleRate = 16000
     private val frameSamples = 512 // 32ms window -> 1KB buffer
@@ -38,14 +44,6 @@ class WakeWordEngine(
     private var pausedForCommand = false
 
     private var monitorJob: Job? = null
-
-    private val wakeKeywords = listOf(
-        "hey jarvis",
-        "hi jarvis",
-        "ok jarvis",
-        "okay jarvis",
-        "jarvis"
-    )
 
     fun start(scope: CoroutineScope) {
         if (monitorJob?.isActive == true) return
@@ -68,17 +66,9 @@ class WakeWordEngine(
     }
 
     private suspend fun runLoop() {
-        val minBuf = AudioRecord.getMinBufferSize(
-            sampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(frameSamples * 4)
+        var continuousHotUntilMs = 0L
 
-        val pcmBuffer = ShortArray(frameSamples)
-        var lastUiEmit = 0L
-        var speechFrames = 0
-
-        while (kotlinx.coroutines.currentCoroutineContext().isActive) {
+        while (currentCoroutineContext().isActive) {
             if (pausedForCommand) {
                 delay(150L)
                 continue
@@ -91,103 +81,164 @@ class WakeWordEngine(
                 continue
             }
 
-            var audioRecord: AudioRecord? = null
-            try {
-                audioRecord = AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                    sampleRate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minBuf
-                )
+            val mode = modeProvider()
 
-                if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
-                    Log.w(TAG, "AudioRecord failed to initialize; retrying in 1.5s")
-                    audioRecord.release()
-                    delay(1500L)
-                    continue
+            when (mode) {
+                ListeningMode.PRO -> {
+                    // PRO: Always-hot continuous SpeechRecognizer with instant partial-result match
+                    runContinuousWakePass(timeoutMs = 7500L)
                 }
 
-                audioRecord.startRecording()
-                speechFrames = 0
-
-                while (kotlinx.coroutines.currentCoroutineContext().isActive && !pausedForCommand) {
-                    val read = audioRecord.read(pcmBuffer, 0, frameSamples)
-                    if (read <= 0) {
-                        delay(40L)
-                        continue
-                    }
-
-                    val (rmsNorm, zcr) = computeAcousticFeatures(pcmBuffer, read)
+                ListeningMode.BALANCED -> {
                     val now = System.currentTimeMillis()
-                    if (now - lastUiEmit > 85L) {
-                        stateBus.setAudioLevel((rmsNorm * 4f).coerceIn(0f, 1f))
-                        lastUiEmit = now
-                    }
-
-                    // Sensitivity 0.1..0.95 -> threshold 0.12..0.02
-                    val threshold = 0.13f - (sensitivityProvider().coerceIn(0.1f, 0.95f) * 0.11f)
-                    val isSpeechBand = rmsNorm > threshold && zcr in 0.02f..0.38f
-
-                    if (isSpeechBand) {
-                        speechFrames++
+                    if (now < continuousHotUntilMs) {
+                        val outcome = runContinuousWakePass(timeoutMs = 6500L)
+                        if (outcome.hadSpeechOrMatch) {
+                            continuousHotUntilMs = System.currentTimeMillis() + 35_000L
+                        }
                     } else {
-                        speechFrames = (speechFrames - 1).coerceAtLeast(0)
+                        // Rest in low-power VAD until speech sound arrives, then enter 35s hot window
+                        val heardVoice = waitForVadSpeechOnset(requiredFrames = 2)
+                        if (heardVoice && !pausedForCommand) {
+                            continuousHotUntilMs = System.currentTimeMillis() + 35_000L
+                            runContinuousWakePass(timeoutMs = 5500L)
+                        }
                     }
+                }
 
-                    // Require ~160ms of speech-band energy before invoking offline wake check
-                    if (speechFrames >= 5) {
-                        speechFrames = 0
-                        break
+                ListeningMode.ECO -> {
+                    // ECO: Ultra-lightweight VAD gate + fast single wake check for budget hardware
+                    val heardVoice = waitForVadSpeechOnset(requiredFrames = 2)
+                    if (heardVoice && !pausedForCommand) {
+                        runContinuousWakePass(timeoutMs = 4200L)
+                        delay(200L)
                     }
-                }
-            } catch (se: SecurityException) {
-                Log.e(TAG, "Missing RECORD_AUDIO permission", se)
-                delay(1500L)
-                continue
-            } catch (e: Exception) {
-                Log.e(TAG, "AudioRecord loop error", e)
-                delay(800L)
-                continue
-            } finally {
-                try {
-                    audioRecord?.stop()
-                } catch (_: Exception) {
-                }
-                try {
-                    audioRecord?.release()
-                } catch (_: Exception) {
-                }
-            }
-
-            if (!pausedForCommand && kotlinx.coroutines.currentCoroutineContext().isActive) {
-                val matched = verifyWakeKeywordOffline()
-                if (matched) {
-                    pausedForCommand = true
-                    try {
-                        onWakeDetected()
-                    } finally {
-                        pausedForCommand = false
-                    }
-                    delay(500L)
-                } else {
-                    // Brief cooldown before re-arming VAD
-                    delay(350L)
                 }
             }
         }
     }
 
-    private suspend fun verifyWakeKeywordOffline(): Boolean {
-        val res = speechListener.listenOnce(
-            preferOffline = true,
-            timeoutMs = 2800L,
+    private suspend fun runContinuousWakePass(timeoutMs: Long): WakeListenOutcome {
+        val outcome = speechListener.listenForWakePhrase(
+            preferOffline = preferOfflineProvider(),
+            timeoutMs = timeoutMs,
             onRmsLevel = { stateBus.setAudioLevel(it) }
         )
-        val heard = res.getOrNull()?.lowercase()?.trim().orEmpty()
-        if (heard.isEmpty()) return false
-        Log.d(TAG, "Wake check heard: \"$heard\"")
-        return wakeKeywords.any { keyword -> heard.contains(keyword) }
+
+        if (outcome.matched && !pausedForCommand && currentCoroutineContext().isActive) {
+            pausedForCommand = true
+            try {
+                onWakeDetected(outcome.trailingCommand)
+            } finally {
+                pausedForCommand = false
+            }
+            delay(350L)
+        } else if (outcome.errorCode == android.speech.SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
+            delay(450L)
+        } else {
+            delay(80L)
+        }
+        return outcome
+    }
+
+    private suspend fun waitForVadSpeechOnset(requiredFrames: Int): Boolean {
+        val minBuf = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(frameSamples * 4)
+
+        val pcmBuffer = ShortArray(frameSamples)
+        var lastUiEmit = 0L
+        var speechFrames = 0
+        var audioRecord: AudioRecord? = null
+
+        try {
+            audioRecord = openBestAudioRecord(minBuf)
+            if (audioRecord == null) {
+                delay(1200L)
+                return false
+            }
+
+            audioRecord.startRecording()
+            while (currentCoroutineContext().isActive && !pausedForCommand) {
+                // Re-check if user switched to PRO mode while resting in VAD
+                if (modeProvider() == ListeningMode.PRO) {
+                    return false
+                }
+
+                val read = audioRecord.read(pcmBuffer, 0, frameSamples)
+                if (read <= 0) {
+                    delay(40L)
+                    continue
+                }
+
+                val (rmsNorm, zcr) = computeAcousticFeatures(pcmBuffer, read)
+                val now = System.currentTimeMillis()
+                if (now - lastUiEmit > 90L) {
+                    stateBus.setAudioLevel((rmsNorm * 5f).coerceIn(0f, 1f))
+                    lastUiEmit = now
+                }
+
+                // More sensitive threshold for sharp listening
+                val sens = sensitivityProvider().coerceIn(0.1f, 0.95f)
+                val threshold = 0.08f - (sens * 0.068f) // 0.015..0.073
+                val isSpeechBand = rmsNorm > threshold && zcr in 0.015f..0.42f
+
+                if (isSpeechBand) {
+                    speechFrames++
+                } else {
+                    speechFrames = (speechFrames - 1).coerceAtLeast(0)
+                }
+
+                if (speechFrames >= requiredFrames) {
+                    return true
+                }
+            }
+        } catch (se: SecurityException) {
+            Log.e(TAG, "Missing RECORD_AUDIO permission", se)
+            stateBus.setPhase(EnginePhase.ERROR, "Microphone permission required")
+            delay(1500L)
+        } catch (e: Exception) {
+            Log.e(TAG, "AudioRecord VAD error", e)
+            delay(700L)
+        } finally {
+            try {
+                audioRecord?.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                audioRecord?.release()
+            } catch (_: Exception) {
+            }
+        }
+        return false
+    }
+
+    private fun openBestAudioRecord(minBuf: Int): AudioRecord? {
+        val sources = listOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC
+        )
+        for (source in sources) {
+            try {
+                val rec = AudioRecord(
+                    source,
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf
+                )
+                if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                    return rec
+                }
+                rec.release()
+            } catch (_: SecurityException) {
+                throw SecurityException("RECORD_AUDIO denied")
+            } catch (_: Exception) {
+            }
+        }
+        return null
     }
 
     private fun computeAcousticFeatures(samples: ShortArray, count: Int): Pair<Float, Float> {
