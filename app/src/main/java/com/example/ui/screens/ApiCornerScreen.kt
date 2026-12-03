@@ -77,7 +77,10 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.ai.EndpointErrorReport
+import com.example.ai.KeyQuotaSnapshot
 import com.example.ai.KeyTestResult
+import com.example.ai.LimitProofQuotaEngine
+import com.example.ai.LimitProofScoreReport
 import com.example.ai.LocalLlmStatus
 import com.example.ai.LocalModelPreset
 import com.example.ai.ProbeStatus
@@ -121,6 +124,8 @@ fun ApiCornerScreen(
     keyTestResults: List<KeyTestResult>,
     isTestingAllKeys: Boolean,
     isNetworkOnline: Boolean,
+    quotaSnapshots: Map<String, KeyQuotaSnapshot>,
+    limitProofScore: LimitProofScoreReport,
     onSubmitKeyForDetection: (
         existingId: String?,
         label: String,
@@ -143,7 +148,9 @@ fun ApiCornerScreen(
         optionalModel: String
     ) -> Unit,
     onTestAllKeys: () -> Unit,
-    onRaceModeChange: (Boolean) -> Unit,
+    onLimitProofModeChange: (Boolean) -> Unit,
+    onDefaultFreeRpmChange: (Int) -> Unit,
+    onDefaultFreeRpdChange: (Int) -> Unit,
     onTestSavedKey: (ApiKeyEntry) -> Unit,
     onRefreshModelsForKey: (ApiKeyEntry) -> Unit,
     onSelectActiveKey: (String) -> Unit,
@@ -689,14 +696,18 @@ fun ApiCornerScreen(
                 }
             }
 
-            // Part 1.4: Reliability Card (per-key health, avg latency, backup warning, Test all keys, Race mode)
-            ReliabilitySummaryCard(
+            // Limit-Proof Quota Card: Score (0-100), warning when < 3 keys, Limit-Proof toggle, editable RPM/RPD caps, health checks
+            LimitProofQuotaCard(
                 apiKeys = apiKeys,
-                raceModeEnabled = settings.raceModeEnabled,
+                settings = settings,
+                quotaSnapshots = quotaSnapshots,
+                limitProofScore = limitProofScore,
                 isNetworkOnline = isNetworkOnline,
                 isTestingAllKeys = isTestingAllKeys,
                 keyTestResults = keyTestResults,
-                onRaceModeChange = onRaceModeChange,
+                onLimitProofModeChange = onLimitProofModeChange,
+                onDefaultFreeRpmChange = onDefaultFreeRpmChange,
+                onDefaultFreeRpdChange = onDefaultFreeRpdChange,
                 onTestAllKeys = onTestAllKeys,
                 onCopyResults = { txt -> clipboard.setText(AnnotatedString(txt)) }
             )
@@ -711,6 +722,7 @@ fun ApiCornerScreen(
                 apiKeys.forEach { entry ->
                     SavedKeyCard(
                         entry = entry,
+                        quotaSnapshot = quotaSnapshots[entry.id],
                         isActive = entry.id == activeKeyId,
                         isBusy = isVerifyingKey,
                         onSelectActive = { onSelectActiveKey(entry.id) },
@@ -991,6 +1003,7 @@ private fun ManualSetupFormCard(
 @Composable
 private fun SavedKeyCard(
     entry: ApiKeyEntry,
+    quotaSnapshot: KeyQuotaSnapshot?,
     isActive: Boolean,
     isBusy: Boolean,
     onSelectActive: () -> Unit,
@@ -1158,6 +1171,73 @@ private fun SavedKeyCard(
                 )
             }
 
+            if (quotaSnapshot != null) {
+                val isNoFreeQuota = quotaSnapshot.isNoFreeQuota()
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = PanelElevated,
+                    border = BorderStroke(1.dp, if (isNoFreeQuota) CoralError.copy(alpha = 0.55f) else GlassBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        if (isNoFreeQuota) {
+                            Text(
+                                text = "NO FREE QUOTA (24h LOCK) — limit: 0 / no free tier returned",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CoralError
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Min: ${quotaSnapshot.rpmUsed}/${quotaSnapshot.rpmLimit} RPM (80% cut @ ${quotaSnapshot.rpmCutoff})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (quotaSnapshot.rpmUsed >= quotaSnapshot.rpmCutoff) AmberWarning else TextSecondary
+                            )
+                            Text(
+                                text = "TPM ${quotaSnapshot.tpmUsed}/${quotaSnapshot.tpmLimit}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextMuted
+                            )
+                        }
+                        LinearProgressIndicator(
+                            progress = { quotaSnapshot.minuteUtilization },
+                            color = if (quotaSnapshot.rpmUsed >= quotaSnapshot.rpmCutoff) AmberWarning else ArcCyan,
+                            trackColor = PanelSurface,
+                            modifier = Modifier.fillMaxWidth().height(5.dp)
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Day: ${quotaSnapshot.rpdUsed}/${quotaSnapshot.rpdLimit} RPD (80% cut @ ${quotaSnapshot.rpdCutoff})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (quotaSnapshot.rpdUsed >= quotaSnapshot.rpdCutoff) AmberWarning else TextSecondary
+                            )
+                            Text(
+                                text = if (quotaSnapshot.isWithinBudget) "Ready" else (quotaSnapshot.blockReason ?: "Paused"),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (quotaSnapshot.isWithinBudget) EmeraldActive else AmberWarning
+                            )
+                        }
+                        LinearProgressIndicator(
+                            progress = { quotaSnapshot.dayUtilization },
+                            color = if (quotaSnapshot.rpdUsed >= quotaSnapshot.rpdCutoff) AmberWarning else EmeraldActive,
+                            trackColor = PanelSurface,
+                            modifier = Modifier.fillMaxWidth().height(5.dp)
+                        )
+                        Text(
+                            text = "Next reset in ${quotaSnapshot.nextResetCountdown} • ${quotaSnapshot.nextResetLocalIst}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ArcCyan
+                        )
+                    }
+                }
+            }
+
             if (entry.needsBilling || isCooling) {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
@@ -1308,24 +1388,32 @@ private fun ApiErrorBox(message: String, onCopy: () -> Unit) {
 }
 
 @Composable
-private fun ReliabilitySummaryCard(
+private fun LimitProofQuotaCard(
     apiKeys: List<ApiKeyEntry>,
-    raceModeEnabled: Boolean,
+    settings: JarvisSettings,
+    quotaSnapshots: Map<String, KeyQuotaSnapshot>,
+    limitProofScore: LimitProofScoreReport,
     isNetworkOnline: Boolean,
     isTestingAllKeys: Boolean,
     keyTestResults: List<KeyTestResult>,
-    onRaceModeChange: (Boolean) -> Unit,
+    onLimitProofModeChange: (Boolean) -> Unit,
+    onDefaultFreeRpmChange: (Int) -> Unit,
+    onDefaultFreeRpdChange: (Int) -> Unit,
     onTestAllKeys: () -> Unit,
     onCopyResults: (String) -> Unit
 ) {
-    val healthyCount = apiKeys.count { it.enabled && !it.invalidKey && !it.needsBilling }
     val fmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+    val rpmCutoffPreview = LimitProofQuotaEngine.computeCutoff(settings.defaultFreeRpmLimit, settings.quotaCutoffRatio)
+    val rpdCutoffPreview = LimitProofQuotaEngine.computeCutoff(settings.defaultFreeRpdLimit, settings.quotaCutoffRatio)
 
     Card(
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = PanelSurface),
-        border = BorderStroke(1.dp, if (healthyCount < 2) AmberWarning.copy(alpha = 0.55f) else GlassBorder),
-        modifier = Modifier.fillMaxWidth().testTag("reliability_card")
+        border = BorderStroke(
+            1.dp,
+            if (limitProofScore.showLowKeysWarning) AmberWarning.copy(alpha = 0.55f) else ArcCyan.copy(alpha = 0.45f)
+        ),
+        modifier = Modifier.fillMaxWidth().testTag("limit_proof_quota_card")
     ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
@@ -1333,13 +1421,13 @@ private fun ReliabilitySummaryCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("LLM RELIABILITY & RACE MODE", style = MaterialTheme.typography.labelMedium, color = ArcCyan)
+                Text("LIMIT-PROOF QUOTA & KEY POOL", style = MaterialTheme.typography.labelMedium, color = ArcCyan)
                 Surface(
                     shape = RoundedCornerShape(8.dp),
                     color = if (isNetworkOnline) EmeraldActive.copy(alpha = 0.16f) else CoralError.copy(alpha = 0.16f)
                 ) {
                     Text(
-                        text = if (isNetworkOnline) "NETWORK ONLINE" else "OFFLINE",
+                        text = if (isNetworkOnline) "ONLINE" else "OFFLINE",
                         style = MaterialTheme.typography.labelSmall,
                         color = if (isNetworkOnline) EmeraldActive else CoralError,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
@@ -1347,15 +1435,64 @@ private fun ReliabilitySummaryCard(
                 }
             }
 
-            if (healthyCount < 2) {
+            // Limit-Proof Score (0..100) + tips
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = PanelElevated,
+                border = BorderStroke(1.dp, GlassBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Limit-Proof Score",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "${limitProofScore.score} / 100",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = when {
+                                limitProofScore.score >= 80 -> EmeraldActive
+                                limitProofScore.score >= 45 -> ArcCyan
+                                else -> AmberWarning
+                            }
+                        )
+                    }
+                    LinearProgressIndicator(
+                        progress = { (limitProofScore.score / 100f).coerceIn(0f, 1f) },
+                        color = when {
+                            limitProofScore.score >= 80 -> EmeraldActive
+                            limitProofScore.score >= 45 -> ArcCyan
+                            else -> AmberWarning
+                        },
+                        trackColor = PanelSurface,
+                        modifier = Modifier.fillMaxWidth().height(7.dp)
+                    )
+                    Text(
+                        text = "${limitProofScore.healthyFreeKeyCount} healthy keys • ${limitProofScore.distinctHealthyProviderCount} provider(s) • Local LLM: ${if (limitProofScore.localModelInstalled) "Installed" else "Not installed"}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSecondary
+                    )
+                    limitProofScore.tips.forEach { tip ->
+                        Text("• $tip", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                    }
+                }
+            }
+
+            if (limitProofScore.showLowKeysWarning) {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = AmberWarning.copy(alpha = 0.14f),
                     border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.45f)),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().testTag("low_keys_warning_banner")
                 ) {
                     Text(
-                        text = "Add a second provider key for backup. (Currently $healthyCount working key${if (healthyCount == 1) "" else "s"} — e.g. add Google Gemini + Groq or OpenRouter.)",
+                        text = limitProofScore.warningMessage ?: "Add more free keys for a limit-proof setup.",
                         style = MaterialTheme.typography.bodySmall,
                         color = AmberWarning,
                         modifier = Modifier.padding(10.dp)
@@ -1363,16 +1500,92 @@ private fun ReliabilitySummaryCard(
                 }
             }
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text("Limit-Proof Mode", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+                    Text(
+                        text = "Round-robin rotation across healthy free keys, skips keys at 80% budget before 429, caches plans 10m, queues overflow automatically.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                }
+                Switch(
+                    checked = settings.limitProofModeEnabled,
+                    onCheckedChange = onLimitProofModeChange,
+                    colors = SwitchDefaults.colors(checkedThumbColor = VoidObsidian, checkedTrackColor = EmeraldActive),
+                    modifier = Modifier.testTag("limit_proof_mode_switch")
+                )
+            }
+
+            Text(
+                text = "Per-key Minute Budget (RPM) — skips @ 80% ($rpmCutoffPreview/${settings.defaultFreeRpmLimit} calls/min):",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(3, 5, 10, 15).forEach { rpm ->
+                    FilterChip(
+                        selected = settings.defaultFreeRpmLimit == rpm,
+                        onClick = { onDefaultFreeRpmChange(rpm) },
+                        label = { Text("$rpm RPM") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = ArcCyan,
+                            selectedLabelColor = VoidObsidian,
+                            containerColor = PanelElevated,
+                            labelColor = TextSecondary
+                        )
+                    )
+                }
+            }
+
+            Text(
+                text = "Per-key Daily Budget (RPD) — skips @ 80% ($rpdCutoffPreview/${settings.defaultFreeRpdLimit} calls/day):",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(50, 100, 200, 300).forEach { rpd ->
+                    FilterChip(
+                        selected = settings.defaultFreeRpdLimit == rpd,
+                        onClick = { onDefaultFreeRpdChange(rpd) },
+                        label = { Text("$rpd RPD") },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = ArcCyan,
+                            selectedLabelColor = VoidObsidian,
+                            containerColor = PanelElevated,
+                            labelColor = TextSecondary
+                        )
+                    )
+                }
+            }
+
             if (apiKeys.isNotEmpty()) {
                 apiKeys.forEach { entry ->
+                    val snap = quotaSnapshots[entry.id]
                     val status = entry.healthStatus()
-                    val sColor = when (status) {
-                        KeyHealthStatus.HEALTHY -> EmeraldActive
-                        KeyHealthStatus.COOLING_DOWN -> AmberWarning
-                        KeyHealthStatus.INVALID, KeyHealthStatus.NEEDS_BILLING -> CoralError
-                        KeyHealthStatus.DISABLED -> TextMuted
+                    val sColor = when {
+                        snap?.isNoFreeQuota() == true -> CoralError
+                        status == KeyHealthStatus.HEALTHY && snap?.isWithinBudget != false -> EmeraldActive
+                        status == KeyHealthStatus.COOLING_DOWN || snap?.isWithinBudget == false -> AmberWarning
+                        status == KeyHealthStatus.INVALID || status == KeyHealthStatus.NEEDS_BILLING -> CoralError
+                        else -> TextMuted
                     }
                     val lastOk = if (entry.lastSuccessAtMs > 0L) fmt.format(Date(entry.lastSuccessAtMs)) else "—"
+                    val quotaLabel = if (snap != null) {
+                        "Min ${snap.rpmUsed}/${snap.rpmLimit} • Day ${snap.rpdUsed}/${snap.rpdLimit} • Reset ${snap.nextResetCountdown}"
+                    } else {
+                        "${status.label} • OK:$lastOk"
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1387,7 +1600,7 @@ private fun ReliabilitySummaryCard(
                             modifier = Modifier.weight(1f)
                         )
                         Text(
-                            text = "${status.label} • ${entry.avgLatencyMs}ms • OK:$lastOk • ${entry.usageForToday()} today",
+                            text = quotaLabel,
                             style = MaterialTheme.typography.labelSmall,
                             color = sColor
                         )
@@ -1395,42 +1608,21 @@ private fun ReliabilitySummaryCard(
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                    Text("Race Mode (Top 2 keys)", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
-                    Text(
-                        text = "When latency matters, send planning to top 2 eligible keys in parallel; first valid JSON wins.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextSecondary
-                    )
-                }
-                Switch(
-                    checked = raceModeEnabled,
-                    onCheckedChange = onRaceModeChange,
-                    colors = SwitchDefaults.colors(checkedThumbColor = VoidObsidian, checkedTrackColor = ArcCyan),
-                    modifier = Modifier.testTag("race_mode_switch")
-                )
-            }
-
             Button(
                 onClick = onTestAllKeys,
                 enabled = !isTestingAllKeys && apiKeys.isNotEmpty(),
                 colors = ButtonDefaults.buttonColors(containerColor = PanelElevated, contentColor = ArcCyan),
                 border = BorderStroke(1.dp, ArcCyan.copy(alpha = 0.5f)),
-                modifier = Modifier.fillMaxWidth().height(46.dp).testTag("test_all_keys_button")
+                modifier = Modifier.fillMaxWidth().height(48.dp).testTag("test_all_keys_button")
             ) {
                 if (isTestingAllKeys) {
                     CircularProgressIndicator(modifier = Modifier.size(16.dp), color = ArcCyan, strokeWidth = 2.dp)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Testing all keys...")
+                    Text("Checking /models across keys...")
                 } else {
                     Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Test all keys (${apiKeys.size})")
+                    Text("Check all keys via /models (${apiKeys.size})")
                 }
             }
 
@@ -1451,9 +1643,9 @@ private fun ReliabilitySummaryCard(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("KEY TEST REPORT", style = MaterialTheme.typography.labelSmall, color = ArcCyan)
-                            IconButton(onClick = { onCopyResults(summary) }, modifier = Modifier.size(32.dp)) {
-                                Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy report", tint = ArcCyan, modifier = Modifier.size(15.dp))
+                            Text("KEY HEALTH CHECK (/models)", style = MaterialTheme.typography.labelSmall, color = ArcCyan)
+                            IconButton(onClick = { onCopyResults(summary) }, modifier = Modifier.size(40.dp)) {
+                                Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy report", tint = ArcCyan, modifier = Modifier.size(16.dp))
                             }
                         }
                         Text(summary, style = MaterialTheme.typography.bodySmall, color = TextSecondary)

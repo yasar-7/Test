@@ -174,6 +174,10 @@ private fun JarvisAppRoot(
     val tanglishTestOutcomes by viewModel.tanglishTestOutcomes.collectAsStateWithLifecycle()
     val isRunningScreenTest by viewModel.isRunningScreenTest.collectAsStateWithLifecycle()
     val isNetworkOnline by viewModel.isNetworkOnline.collectAsStateWithLifecycle()
+    val quotaSnapshots by viewModel.quotaSnapshots.collectAsStateWithLifecycle()
+    val limitProofScore by viewModel.limitProofScore.collectAsStateWithLifecycle()
+    val cloudCallLedger by viewModel.cloudCallLedger.collectAsStateWithLifecycle()
+    val queuedRetryCommands by viewModel.queuedRetryCommands.collectAsStateWithLifecycle()
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -464,6 +468,8 @@ private fun JarvisAppRoot(
                                 keyTestResults = keyTestResults,
                                 isTestingAllKeys = isTestingAllKeys,
                                 isNetworkOnline = isNetworkOnline,
+                                quotaSnapshots = quotaSnapshots,
+                                limitProofScore = limitProofScore,
                                 onSubmitKeyForDetection = { id, label, prov, key, url, auth, tier, prefModel ->
                                     viewModel.submitPastedKeyForDetection(id, label, prov, key, url, auth, tier, prefModel)
                                 },
@@ -473,7 +479,9 @@ private fun JarvisAppRoot(
                                     viewModel.testManualEndpoint(id, label, key, url, auth, tier, model)
                                 },
                                 onTestAllKeys = { viewModel.testAllKeys() },
-                                onRaceModeChange = { viewModel.updateRaceModeEnabled(it) },
+                                onLimitProofModeChange = { viewModel.updateLimitProofModeEnabled(it) },
+                                onDefaultFreeRpmChange = { viewModel.updateDefaultFreeRpmLimit(it) },
+                                onDefaultFreeRpdChange = { viewModel.updateDefaultFreeRpdLimit(it) },
                                 onTestSavedKey = { viewModel.testSavedKey(it) },
                                 onRefreshModelsForKey = { viewModel.refreshModelsForKey(it) },
                                 onSelectActiveKey = { viewModel.selectActiveApiKey(it) },
@@ -509,6 +517,9 @@ private fun JarvisAppRoot(
                                 secondOpenReport = secondOpenReport,
                                 isSimulatingSecondOpen = isSimulatingSecondOpen,
                                 tanglishTestOutcomes = tanglishTestOutcomes,
+                                cloudCallLedger = cloudCallLedger,
+                                queuedRetryCommands = queuedRetryCommands,
+                                onResetQuotaCounters = { viewModel.resetQuotaCounters() },
                                 onTestAllKeys = { viewModel.testAllKeys() },
                                 onSimulateSecondOpen = { viewModel.simulateSecondOpen() },
                                 onRunTanglishTests = { viewModel.runTanglishTests() },

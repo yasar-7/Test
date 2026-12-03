@@ -20,6 +20,7 @@ import com.example.ai.JarvisPlannedAction
 import com.example.ai.ScreenSnapshot
 import com.example.ai.SmartScreenAnalyser
 import com.example.data.repo.AppPackageRepository
+import com.example.data.repo.AppUiKnowledgeRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -570,17 +571,57 @@ class JarvisAccessibilityService : AccessibilityService() {
             return ActionExecutionResult(planned, false, "Search query is empty")
         }
 
+        val uiKnowledge = (application as? JarvisApplication)?.appUiKnowledgeRepo
         var workingSnap = initialSnapshot
-        var editableNode = workingSnap.elements.firstOrNull {
+        val rememberedBar = uiKnowledge?.findFeature(workingSnap.packageName, AppUiKnowledgeRepository.FEATURE_SEARCH_BAR)
+        var editableNode = workingSnap.elements.firstOrNull { el ->
+            el.editable && rememberedBar != null && (
+                (!rememberedBar.viewId.isBlank() && el.viewId.equals(rememberedBar.viewId, true)) ||
+                    el.label.equals(rememberedBar.targetLabel, true)
+                )
+        } ?: workingSnap.elements.firstOrNull {
             it.editable && (it.label.contains("search", true) || (it.viewId?.contains("search", true) == true))
         } ?: workingSnap.elements.firstOrNull { it.editable }
 
         if (editableNode == null) {
-            val searchMatch = SmartScreenAnalyser.findTarget("search", workingSnap)
-                ?: SmartScreenAnalyser.findTarget("explore", workingSnap)
-                ?: SmartScreenAnalyser.findTarget("find", workingSnap)
+            val rememberedIcon = uiKnowledge?.findFeature(workingSnap.packageName, AppUiKnowledgeRepository.FEATURE_SEARCH_ICON)
+            val iconNodeFromMemory = rememberedIcon?.let { mem ->
+                workingSnap.elements.firstOrNull { el ->
+                    (!mem.viewId.isBlank() && el.viewId.equals(mem.viewId, true)) ||
+                        (mem.targetLabel.isNotBlank() && el.label.equals(mem.targetLabel, true))
+                }
+            }
+            val searchMatch = if (iconNodeFromMemory != null) {
+                com.example.ai.TargetMatchResult(
+                    action = "tap",
+                    x = iconNodeFromMemory.bounds.centerX(),
+                    y = iconNodeFromMemory.bounds.centerY(),
+                    confidence = 0.96f,
+                    matchedNode = iconNodeFromMemory,
+                    candidates = emptyList(),
+                    layerUsed = "AppUiKnowledge Memory"
+                )
+            } else {
+                SmartScreenAnalyser.findTarget("search", workingSnap)
+                    ?: SmartScreenAnalyser.findTarget("explore", workingSnap)
+                    ?: SmartScreenAnalyser.findTarget("find", workingSnap)
+            }
+
             if (searchMatch != null && searchMatch.confidence >= 0.45f) {
                 tapAtCoordinates(searchMatch.x, searchMatch.y)
+                searchMatch.matchedNode?.let { iconNode ->
+                    uiKnowledge?.recordNodeHit(
+                        packageName = workingSnap.packageName,
+                        featureKey = AppUiKnowledgeRepository.FEATURE_SEARCH_ICON,
+                        node = iconNode,
+                        layoutHint = "search_icon_trigger"
+                    )
+                }
+                delay(650L)
+                workingSnap = captureCompactScreen()
+                editableNode = workingSnap.elements.firstOrNull { it.editable }
+            } else if (rememberedIcon != null && rememberedIcon.centerX > 0 && rememberedIcon.centerY > 0) {
+                tapAtCoordinates(rememberedIcon.centerX, rememberedIcon.centerY)
                 delay(650L)
                 workingSnap = captureCompactScreen()
                 editableNode = workingSnap.elements.firstOrNull { it.editable }
@@ -591,6 +632,13 @@ class JarvisAccessibilityService : AccessibilityService() {
             return ActionExecutionResult(planned, false, "Could not open search input inside ${workingSnap.packageName}")
         }
 
+        uiKnowledge?.recordNodeHit(
+            packageName = workingSnap.packageName,
+            featureKey = AppUiKnowledgeRepository.FEATURE_SEARCH_BAR,
+            node = editableNode,
+            layoutHint = "search_input_box"
+        )
+
         val typeResult = performType(
             JarvisPlannedAction(JarvisActionType.TYPE, target = "#${editableNode.id}", text = query),
             workingSnap
@@ -598,7 +646,6 @@ class JarvisAccessibilityService : AccessibilityService() {
         if (!typeResult.success) return typeResult
 
         delay(450L)
-        // Try IME Enter submit on Android 11+
         val root = rootInActiveWindow
         val focused = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: editableNode.let { root?.let { r -> findLiveNodeMatching(r, it) } }
         var submitted = false
@@ -631,9 +678,21 @@ class JarvisAccessibilityService : AccessibilityService() {
         planned: JarvisPlannedAction,
         snapshot: ScreenSnapshot
     ): ActionExecutionResult {
-        val targetMatch = SmartScreenAnalyser.selectOrdinalCandidate(planned.target.ifBlank { planned.text }, snapshot)
+        val ordArg = planned.target.ifBlank { planned.text }
+        val targetMatch = SmartScreenAnalyser.selectOrdinalCandidate(ordArg, snapshot)
             ?: return ActionExecutionResult(planned, false, "Could not locate result item \"${planned.target}\"")
         val ok = tapAtCoordinates(targetMatch.x, targetMatch.y)
+        if (ok && (ordArg == "1" || ordArg.equals("first", true))) {
+            val matchedNode = snapshot.elements.firstOrNull { it.id == targetMatch.nodeId }
+            if (matchedNode != null) {
+                (application as? JarvisApplication)?.appUiKnowledgeRepo?.recordNodeHit(
+                    packageName = snapshot.packageName,
+                    featureKey = AppUiKnowledgeRepository.FEATURE_FIRST_RESULT,
+                    node = matchedNode,
+                    layoutHint = "ordinal_1"
+                )
+            }
+        }
         return ActionExecutionResult(
             planned,
             ok,
@@ -652,6 +711,16 @@ class JarvisAccessibilityService : AccessibilityService() {
             ?: SmartScreenAnalyser.findTarget("ok", snapshot)
             ?: return ActionExecutionResult(planned, false, "Confirm/send button not visible on screen")
         val ok = tapAtCoordinates(match.x, match.y)
+        if (ok) {
+            match.matchedNode?.let { node ->
+                (application as? JarvisApplication)?.appUiKnowledgeRepo?.recordNodeHit(
+                    packageName = snapshot.packageName,
+                    featureKey = AppUiKnowledgeRepository.FEATURE_SEND_BUTTON,
+                    node = node,
+                    layoutHint = "confirm_button"
+                )
+            }
+        }
         return ActionExecutionResult(
             planned,
             ok,

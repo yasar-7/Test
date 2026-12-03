@@ -89,3 +89,21 @@ interface ChoiceMemoryDao {
     @Query("DELETE FROM choice_memory")
     suspend fun clearAll()
 }
+
+@Dao
+interface AppUiKnowledgeDao {
+    @Query("SELECT * FROM app_ui_knowledge WHERE packageName = :packageName ORDER BY hitCount DESC, updatedAt DESC")
+    suspend fun findForApp(packageName: String): List<AppUiKnowledgeEntity>
+
+    @Query("SELECT * FROM app_ui_knowledge WHERE packageName = :packageName AND featureKey = :featureKey LIMIT 1")
+    suspend fun findFeature(packageName: String, featureKey: String): AppUiKnowledgeEntity?
+
+    @Query("SELECT * FROM app_ui_knowledge ORDER BY updatedAt DESC")
+    suspend fun getAll(): List<AppUiKnowledgeEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(item: AppUiKnowledgeEntity)
+
+    @Query("DELETE FROM app_ui_knowledge")
+    suspend fun clearAll()
+}

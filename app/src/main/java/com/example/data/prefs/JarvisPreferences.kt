@@ -222,6 +222,11 @@ data class JarvisSettings(
     val paidWarningConfirmed: Boolean = false,
     val unknownPrefixNoticeAccepted: Boolean = false,
     val raceModeEnabled: Boolean = false,
+    val limitProofModeEnabled: Boolean = true,
+    val defaultFreeRpmLimit: Int = 5,
+    val defaultFreeRpdLimit: Int = 100,
+    val defaultFreeTpmLimit: Int = 12_000,
+    val quotaCutoffRatio: Float = 0.80f,
     val skipAskStrongMatch: Boolean = true,
     val voiceLanguageMode: VoiceLanguageMode = VoiceLanguageMode.AUTO
 )
@@ -253,6 +258,11 @@ class JarvisPreferencesRepository(private val context: Context) {
         val PAID_WARNING_CONFIRMED = booleanPreferencesKey("paid_warning_confirmed")
         val UNKNOWN_PREFIX_NOTICE_ACCEPTED = booleanPreferencesKey("unknown_prefix_notice_accepted")
         val RACE_MODE_ENABLED = booleanPreferencesKey("race_mode_enabled")
+        val LIMIT_PROOF_MODE_ENABLED = booleanPreferencesKey("limit_proof_mode_enabled")
+        val DEFAULT_FREE_RPM_LIMIT = intPreferencesKey("default_free_rpm_limit")
+        val DEFAULT_FREE_RPD_LIMIT = intPreferencesKey("default_free_rpd_limit")
+        val DEFAULT_FREE_TPM_LIMIT = intPreferencesKey("default_free_tpm_limit")
+        val QUOTA_CUTOFF_RATIO = floatPreferencesKey("quota_cutoff_ratio")
         val SKIP_ASK_STRONG_MATCH = booleanPreferencesKey("skip_ask_strong_match")
         val VOICE_LANGUAGE_MODE = stringPreferencesKey("voice_language_mode")
     }
@@ -283,7 +293,12 @@ class JarvisPreferencesRepository(private val context: Context) {
             dailyPaidSpendLimitUsd = (prefs[Keys.DAILY_PAID_SPEND_LIMIT] ?: 1.0f).coerceIn(0.1f, 100f),
             paidWarningConfirmed = prefs[Keys.PAID_WARNING_CONFIRMED] ?: false,
             unknownPrefixNoticeAccepted = prefs[Keys.UNKNOWN_PREFIX_NOTICE_ACCEPTED] ?: false,
-            raceModeEnabled = prefs[Keys.RACE_MODE_ENABLED] ?: false,
+            raceModeEnabled = false,
+            limitProofModeEnabled = prefs[Keys.LIMIT_PROOF_MODE_ENABLED] ?: true,
+            defaultFreeRpmLimit = (prefs[Keys.DEFAULT_FREE_RPM_LIMIT] ?: 5).coerceIn(1, 60),
+            defaultFreeRpdLimit = (prefs[Keys.DEFAULT_FREE_RPD_LIMIT] ?: 100).coerceIn(5, 5000),
+            defaultFreeTpmLimit = (prefs[Keys.DEFAULT_FREE_TPM_LIMIT] ?: 12_000).coerceIn(1000, 200_000),
+            quotaCutoffRatio = (prefs[Keys.QUOTA_CUTOFF_RATIO] ?: 0.80f).coerceIn(0.50f, 1.0f),
             skipAskStrongMatch = prefs[Keys.SKIP_ASK_STRONG_MATCH] ?: true,
             voiceLanguageMode = VoiceLanguageMode.fromName(prefs[Keys.VOICE_LANGUAGE_MODE])
         )
@@ -399,7 +414,23 @@ class JarvisPreferencesRepository(private val context: Context) {
     }
 
     suspend fun setRaceModeEnabled(enabled: Boolean) {
-        context.jarvisDataStore.edit { it[Keys.RACE_MODE_ENABLED] = enabled }
+        context.jarvisDataStore.edit { it[Keys.RACE_MODE_ENABLED] = false }
+    }
+
+    suspend fun setLimitProofModeEnabled(enabled: Boolean) {
+        context.jarvisDataStore.edit { it[Keys.LIMIT_PROOF_MODE_ENABLED] = enabled }
+    }
+
+    suspend fun setDefaultFreeRpmLimit(limit: Int) {
+        context.jarvisDataStore.edit { it[Keys.DEFAULT_FREE_RPM_LIMIT] = limit.coerceIn(1, 60) }
+    }
+
+    suspend fun setDefaultFreeRpdLimit(limit: Int) {
+        context.jarvisDataStore.edit { it[Keys.DEFAULT_FREE_RPD_LIMIT] = limit.coerceIn(5, 5000) }
+    }
+
+    suspend fun setDefaultFreeTpmLimit(limit: Int) {
+        context.jarvisDataStore.edit { it[Keys.DEFAULT_FREE_TPM_LIMIT] = limit.coerceIn(1000, 200_000) }
     }
 
     suspend fun setSkipAskStrongMatch(enabled: Boolean) {

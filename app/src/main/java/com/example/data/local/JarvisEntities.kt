@@ -73,3 +73,20 @@ data class ChoiceMemoryEntity(
     val hitCount: Int = 1,
     val updatedAt: Long = System.currentTimeMillis()
 )
+
+@Entity(
+    tableName = "app_ui_knowledge",
+    indices = [Index(value = ["packageName", "featureKey"], unique = true)]
+)
+data class AppUiKnowledgeEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val packageName: String,
+    val featureKey: String,
+    val targetLabel: String,
+    val viewId: String = "",
+    val centerX: Int = 0,
+    val centerY: Int = 0,
+    val layoutHint: String = "",
+    val hitCount: Int = 1,
+    val updatedAt: Long = System.currentTimeMillis()
+)

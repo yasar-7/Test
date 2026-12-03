@@ -5,9 +5,13 @@ import com.example.ai.BargeInCommand
 import com.example.ai.ChoiceReply
 import com.example.ai.CompactUiNode
 import com.example.ai.JarvisActionType
+import com.example.ai.JarvisLlmPlan
 import com.example.ai.JarvisLlmPlanner
+import com.example.ai.JarvisPlannedAction
+import com.example.ai.LimitProofQuotaEngine
 import com.example.ai.ScreenSnapshot
 import com.example.ai.TanglishNormalizer
+import com.example.ai.TemplateCommandPlanner
 import com.example.data.prefs.AiProvider
 import com.example.data.prefs.ApiKeyEntry
 import com.example.data.prefs.ApiKeyVault
@@ -17,6 +21,7 @@ import com.example.data.repo.AppPackageRepository
 import com.example.voice.WakePhraseMatcher
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -201,5 +206,120 @@ class JarvisActionModelsTest {
         val compactLine = ocrNode.toCompactLine()
         assertTrue(compactLine.contains("[#4] OCR \"Confirm\""))
         assertTrue(compactLine.contains("ocr"))
+    }
+
+    @Test
+    fun limitProof_tier0AndTier1_coverAtLeast90PercentWithZeroCloudCalls() {
+        val commands = listOf(
+            // Single-rule Tier 0 candidates
+            "open youtube",
+            "call mom",
+            "turn on flashlight",
+            "go back",
+            "volume up",
+            // Tier 1 multi-step & Tanglish template commands
+            "Instagram-la cricket search pannu",
+            "YouTube-la Leo trailer play pannu",
+            "WhatsApp-la Amma-ku hi anuppu",
+            "open settings and tap Battery",
+            "open first result",
+            "then open that",
+            "scroll down"
+        )
+        val locallyHandled = commands.count { raw ->
+            val norm = TanglishNormalizer.normalize(raw)
+            val isTier0Candidate = !norm.isCompound && norm.isSingleSimpleRuleCandidate
+            val tier1 = TemplateCommandPlanner.tryPlanPure(raw, norm, "com.instagram.android")
+            isTier0Candidate || tier1 != null
+        }
+        assertTrue("Expected >= 11/12 (90%+) local handling, got $locallyHandled", locallyHandled >= 11)
+    }
+
+    @Test
+    fun templatePlanner_planCache_expiresAfter10Minutes() {
+        val planner = TemplateCommandPlanner()
+        val samplePlan = JarvisLlmPlan(
+            actions = listOf(JarvisPlannedAction(JarvisActionType.OPEN_APP, target = "YouTube")),
+            spokenReply = "Opening YouTube.",
+            done = true,
+            rawJson = "{}"
+        )
+        val t0 = 1_700_000_000_000L
+        planner.cachePlan("open youtube and search music", "com.android.launcher", samplePlan, nowMs = t0)
+        assertNotNull(planner.getCachedPlan("open youtube and search music", "com.android.launcher", nowMs = t0 + 60_000L))
+        assertNull(
+            planner.getCachedPlan(
+                "open youtube and search music",
+                "com.android.launcher",
+                nowMs = t0 + TemplateCommandPlanner.PLAN_CACHE_TTL_MS + 1L
+            )
+        )
+    }
+
+    @Test
+    fun quotaEngine_enforces80PercentCutoffAndRoundRobinAnd24hZeroQuotaLock() {
+        val engine = LimitProofQuotaEngine(backingPrefs = null)
+        assertEquals(4, LimitProofQuotaEngine.computeCutoff(5, 0.80f))
+        assertEquals(80, LimitProofQuotaEngine.computeCutoff(100, 0.80f))
+
+        val k1 = ApiKeyEntry(id = "k1", label = "Gemini #1", provider = AiProvider.GEMINI, apiKey = "AIza1", tier = KeyTier.FREE, priority = 1, selectedModel = "gemini-3.5-flash-lite")
+        val k2 = ApiKeyEntry(id = "k2", label = "Groq #1", provider = AiProvider.GROQ, apiKey = "gsk_1", tier = KeyTier.FREE, priority = 1, selectedModel = "llama-3.1-8b-instant")
+        val k3 = ApiKeyEntry(id = "k3", label = "Cerebras #1", provider = AiProvider.CEREBRAS, apiKey = "csk-1", tier = KeyTier.FREE, priority = 1, selectedModel = "llama3.1-8b")
+        val pool = listOf(k1, k2, k3)
+
+        val now = 1_700_000_000_000L
+        val s1 = engine.selectRoundRobinPool(pool, allowPaidApis = false, dailyGlobalCallCap = 500, dailyPaidCallCap = 20, advanceCursor = true, nowMs = now)
+        val s2 = engine.selectRoundRobinPool(pool, allowPaidApis = false, dailyGlobalCallCap = 500, dailyPaidCallCap = 20, advanceCursor = true, nowMs = now)
+        assertFalse(s1.orderedKeys.first().id == s2.orderedKeys.first().id)
+
+        // Record 4 calls on k1 (5 RPM -> 80% cutoff is 4) -> must skip BEFORE hitting 5 / 429
+        repeat(4) { i ->
+            engine.recordCloudAttempt(k1, "gemini-3.5-flash-lite", 100, 50, "OK", 200L, defaultMaxRpm = 5, defaultMaxRpd = 100, nowMs = now + i * 1000L)
+        }
+        val afterCutoff = engine.selectRoundRobinPool(pool, allowPaidApis = false, dailyGlobalCallCap = 500, dailyPaidCallCap = 20, defaultMaxRpm = 5, defaultMaxRpd = 100, nowMs = now + 5000L)
+        assertFalse(afterCutoff.orderedKeys.any { it.id == "k1" })
+        assertTrue(afterCutoff.orderedKeys.any { it.id == "k2" })
+
+        // "limit: 0" 24h lock
+        engine.recordZeroFreeQuotaLockout("k2", "llama-3.1-8b-instant", AiProvider.GROQ, nowMs = now)
+        assertTrue(engine.isModelLockedNoFreeQuota("k2", "llama-3.1-8b-instant", nowMs = now + 60_000L))
+        assertFalse(engine.isModelLockedNoFreeQuota("k2", "llama-3.1-8b-instant", nowMs = now + LimitProofQuotaEngine.TWENTY_FOUR_HOURS_MS + 1L))
+
+        // Reset counters clears everything + ledger
+        engine.resetAllCounters()
+        assertTrue(engine.ledger.value.isEmpty())
+        assertFalse(engine.isModelLockedNoFreeQuota("k2", "llama-3.1-8b-instant", nowMs = now + 60_000L))
+    }
+
+    @Test
+    fun quotaEngine_pacificMidnightIstAndScoreReportAndFreeModelFilter() {
+        val resetInfo = LimitProofQuotaEngine.computeDailyResetInfo(AiProvider.GEMINI)
+        assertTrue(resetInfo.istClockText.contains("IST"))
+        assertTrue(resetInfo.istClockText.contains("Midnight PT"))
+
+        val twoKeys = listOf(
+            ApiKeyEntry(id = "k1", label = "G1", provider = AiProvider.GEMINI, apiKey = "AIza1", tier = KeyTier.FREE),
+            ApiKeyEntry(id = "k2", label = "G2", provider = AiProvider.GROQ, apiKey = "gsk_2", tier = KeyTier.FREE)
+        )
+        val lowScore = LimitProofQuotaEngine.calculateLimitProofScore(twoKeys, localModelInstalled = false)
+        assertTrue(lowScore.showLowKeysWarning)
+        assertEquals("Add more free keys for a limit-proof setup.", lowScore.warningMessage)
+        assertTrue(lowScore.score in 1..99)
+
+        val fourKeys = twoKeys + listOf(
+            ApiKeyEntry(id = "k3", label = "C3", provider = AiProvider.CEREBRAS, apiKey = "csk-3", tier = KeyTier.FREE),
+            ApiKeyEntry(id = "k4", label = "O4", provider = AiProvider.OPENROUTER, apiKey = "sk-or-4", tier = KeyTier.FREE)
+        )
+        val maxScore = LimitProofQuotaEngine.calculateLimitProofScore(fourKeys, localModelInstalled = true)
+        assertFalse(maxScore.showLowKeysWarning)
+        assertEquals(99, maxScore.score) // 44 + 30 + 25 = 99 (45 + 30 + 25 max)
+
+        val planner = JarvisLlmPlanner()
+        assertTrue(planner.isAllowedFreeTextModel(AiProvider.GEMINI, "gemini-3.5-flash-lite"))
+        assertTrue(planner.isAllowedFreeTextModel(AiProvider.GEMINI, "gemini-3.5-flash"))
+        assertFalse(planner.isAllowedFreeTextModel(AiProvider.GEMINI, "gemini-3.5-pro"))
+        assertFalse(planner.isAllowedFreeTextModel(AiProvider.GEMINI, "imagen-3.0-generate"))
+        assertFalse(planner.isAllowedFreeTextModel(AiProvider.GEMINI, "gemini-2.5-flash-preview-tts"))
+        assertTrue(planner.isZeroFreeQuotaError("Quota exceeded for metric free_tier, limit: 0"))
     }
 }

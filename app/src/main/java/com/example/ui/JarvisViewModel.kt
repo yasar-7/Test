@@ -16,12 +16,17 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.JarvisApplication
 import com.example.accessibility.JarvisAccessibilityService
+import com.example.ai.CloudCallLogEntry
 import com.example.ai.EndpointErrorReport
 import com.example.ai.KeyDetectionOutcome
+import com.example.ai.KeyQuotaSnapshot
 import com.example.ai.KeyTestResult
+import com.example.ai.LimitProofQuotaEngine
+import com.example.ai.LimitProofScoreReport
 import com.example.ai.LocalLlmStatus
 import com.example.ai.LocalModelPreset
 import com.example.ai.ProviderProbeResult
+import com.example.ai.QueuedCloudCommand
 import com.example.ai.SecondOpenReport
 import com.example.ai.SmartScreenAnalyser
 import com.example.ai.TanglishNormalizer
@@ -44,6 +49,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -97,6 +103,48 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _installedLocalModels = MutableStateFlow<List<File>>(emptyList())
     val installedLocalModels: StateFlow<List<File>> = _installedLocalModels.asStateFlow()
+
+    val quotaSnapshots: StateFlow<Map<String, KeyQuotaSnapshot>> = combine(
+        apiKeys,
+        settings,
+        app.llmLayerManager.quotaEngine.quotaVersion
+    ) { keys, s, _ ->
+        app.llmLayerManager.quotaEngine.inspectAllKeys(
+            keys = keys,
+            defaultMaxRpm = s.defaultFreeRpmLimit,
+            defaultMaxRpd = s.defaultFreeRpdLimit,
+            defaultMaxTpm = s.defaultFreeTpmLimit,
+            cutoffRatio = s.quotaCutoffRatio,
+            limitProofEnabled = s.limitProofModeEnabled
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyMap())
+
+    val limitProofScore: StateFlow<LimitProofScoreReport> = combine(
+        apiKeys,
+        installedLocalModels,
+        quotaSnapshots
+    ) { keys, localFiles, snaps ->
+        LimitProofQuotaEngine.calculateLimitProofScore(
+            keys = keys,
+            localModelInstalled = localFiles.isNotEmpty(),
+            quotaSnapshots = snaps
+        )
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000L),
+        LimitProofScoreReport(
+            score = 0,
+            healthyFreeKeyCount = 0,
+            distinctHealthyProviderCount = 0,
+            localModelInstalled = false,
+            showLowKeysWarning = true,
+            warningMessage = "Add more free keys for a limit-proof setup.",
+            tips = emptyList()
+        )
+    )
+
+    val cloudCallLedger: StateFlow<List<CloudCallLogEntry>> = app.llmLayerManager.quotaEngine.ledger
+    val queuedRetryCommands: StateFlow<List<QueuedCloudCommand>> = app.llmLayerManager.cloudQueue.pendingRetryCommands
 
     private val _readiness = MutableStateFlow(SystemReadiness())
     val readiness: StateFlow<SystemReadiness> = _readiness.asStateFlow()
@@ -439,7 +487,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 apiKey = trimmedKey,
                 baseUrlOverride = effectiveBaseUrl,
                 authStyle = effectiveAuth,
-                preferredModel = preferredModel
+                preferredModel = preferredModel,
+                tier = effectiveTier
             )
             _isVerifyingKey.value = false
             handleDetectionOutcome(
@@ -523,7 +572,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 apiKey = trimmedKey,
                 baseUrlOverride = trimmedUrl,
                 authStyle = authStyle,
-                preferredModel = optionalModel
+                preferredModel = optionalModel,
+                tier = tier
             )
             _isVerifyingKey.value = false
             handleDetectionOutcome(
@@ -597,7 +647,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 apiKey = entry.apiKey,
                 customBaseUrl = entry.resolvedBaseUrl(),
                 authStyle = entry.authStyle,
-                preferredModel = entry.selectedModel
+                preferredModel = entry.selectedModel,
+                tier = entry.tier
             )
             _isVerifyingKey.value = false
             res.fold(
@@ -817,8 +868,24 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { app.prefsRepo.setDailyPaidSpendLimitUsd(limitUsd) }
     }
 
-    fun updateRaceModeEnabled(enabled: Boolean) {
-        viewModelScope.launch { app.prefsRepo.setRaceModeEnabled(enabled) }
+    fun updateLimitProofModeEnabled(enabled: Boolean) {
+        viewModelScope.launch { app.prefsRepo.setLimitProofModeEnabled(enabled) }
+    }
+
+    fun updateDefaultFreeRpmLimit(limit: Int) {
+        viewModelScope.launch { app.prefsRepo.setDefaultFreeRpmLimit(limit) }
+    }
+
+    fun updateDefaultFreeRpdLimit(limit: Int) {
+        viewModelScope.launch { app.prefsRepo.setDefaultFreeRpdLimit(limit) }
+    }
+
+    fun resetQuotaCounters() {
+        viewModelScope.launch { app.llmLayerManager.resetQuotaCountersAndTriggerRetries() }
+    }
+
+    fun updateRaceModeEnabled(@Suppress("UNUSED_PARAMETER") enabled: Boolean) {
+        viewModelScope.launch { app.prefsRepo.setRaceModeEnabled(false) }
     }
 
     fun updateSkipAskStrongMatch(enabled: Boolean) {

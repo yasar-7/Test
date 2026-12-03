@@ -183,6 +183,8 @@ class ApiKeyVault(context: Context) {
      * - Transient network/runtime error messages
      * Preserves long-term facts: needsBilling, invalidKey (unless re-tested), capabilities, tier, priority, latency stats.
      */
+    internal val backingPrefsForQuota: SharedPreferences get() = prefs
+
     @Synchronized
     fun clearTransientRuntimeState(clearAllCooldowns: Boolean = false) {
         ensureLoaded()
@@ -204,6 +206,19 @@ class ApiKeyVault(context: Context) {
         if (changed) {
             persist(updated, _activeKeyId.value)
         }
+    }
+
+    @Synchronized
+    fun resetAllQuotaAndCooldownState() {
+        ensureLoaded()
+        val updated = _keys.value.map { entry ->
+            entry.copy(
+                cooldownUntilMs = 0L,
+                todayUsageCount = 0,
+                lastError = if (entry.invalidKey) entry.lastError else null
+            )
+        }
+        persist(updated, _activeKeyId.value)
     }
 
     @Synchronized

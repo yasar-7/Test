@@ -210,20 +210,26 @@ data class ScreenSnapshot(
 ) {
     val isTreeEmpty: Boolean get() = elements.isEmpty()
 
-    fun toCompactPrompt(): String {
+    fun toCompactPrompt(clickableOnly: Boolean = true): String {
         if (blockedByAppAccess) {
             return "Active package: $packageName\nScreen data: BLOCKED BY APP ACCESS MANAGER (do not read or interact with this app)"
         }
-        if (elements.isEmpty()) {
+        val filtered = if (clickableOnly) {
+            val interactive = elements.filter { it.clickable || it.editable }
+            interactive.ifEmpty { elements.take(20) }
+        } else {
+            elements
+        }
+        if (filtered.isEmpty()) {
             return "Active package: $packageName\nElements: NONE (accessibility & OCR both empty)"
         }
         val compactElements = JSONArray().apply {
-            elements.forEach { node ->
+            filtered.take(36).forEach { node ->
                 put(
                     JSONObject().apply {
                         put("id", "#${node.id}")
                         put("type", node.classShort)
-                        put("text", node.label.replace("\n", " ").take(72))
+                        put("text", node.label.replace("\n", " ").take(64))
                         put("bounds", JSONArray(listOf(node.bounds.left, node.bounds.top, node.bounds.right, node.bounds.bottom)))
                         if (!node.viewId.isNullOrBlank()) put("viewId", node.viewId)
                         if (node.clickable) put("click", true)
@@ -238,8 +244,7 @@ data class ScreenSnapshot(
         return JSONObject().apply {
             put("pkg", packageName)
             put("layer", if (ocrFallbackUsed) "a11y+mlkit_ocr" else "a11y_tree")
-            put("hash", treeHash)
-            put("count", elements.size)
+            put("count", filtered.size)
             put("elements", compactElements)
         }.toString()
     }

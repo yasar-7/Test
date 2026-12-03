@@ -5,10 +5,12 @@ import com.example.ai.JarvisLlmPlanner
 import com.example.ai.LlmLayerManager
 import com.example.ai.LocalLlmEngine
 import com.example.ai.OfflineCommandEngine
+import com.example.ai.TemplateCommandPlanner
 import com.example.data.local.JarvisDatabase
 import com.example.data.prefs.ApiKeyVault
 import com.example.data.prefs.JarvisPreferencesRepository
 import com.example.data.repo.AppPackageRepository
+import com.example.data.repo.AppUiKnowledgeRepository
 import com.example.data.repo.ChoiceMemoryRepository
 import com.example.data.repo.CommandHistoryRepository
 import com.example.data.repo.ContactRepository
@@ -33,6 +35,10 @@ class JarvisApplication : Application() {
 
     val appPackageRepo: AppPackageRepository by lazy {
         AppPackageRepository(this, database.appPackageDao())
+    }
+
+    val appUiKnowledgeRepo: AppUiKnowledgeRepository by lazy {
+        AppUiKnowledgeRepository(database.appUiKnowledgeDao())
     }
 
     val contactRepo: ContactRepository by lazy {
@@ -63,23 +69,36 @@ class JarvisApplication : Application() {
         OfflineCommandEngine(appPackageRepo)
     }
 
+    val templatePlanner: TemplateCommandPlanner by lazy {
+        TemplateCommandPlanner(appUiKnowledgeRepo)
+    }
+
     val commandCoordinator: CommandCoordinator by lazy {
         CommandCoordinator(
             stateBus = stateBus,
             ttsManager = ttsManager,
             speechListener = SpeechCommandListener(this),
             offlineEngine = offlineEngine,
+            templatePlanner = templatePlanner,
             localLlmEngine = localLlmEngine,
             llmLayerManager = llmLayerManager,
             llmPlanner = llmPlanner,
             deviceExecutor = deviceExecutor,
             appRepo = appPackageRepo,
+            appUiKnowledgeRepo = appUiKnowledgeRepo,
             contactRepo = contactRepo,
             choiceMemoryRepo = choiceMemoryRepo,
             historyRepo = historyRepo,
             prefsRepo = prefsRepo,
             apiKeyVault = apiKeyVault
         )
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        llmLayerManager.cloudQueue.attachRetryExecutor { queuedCmd ->
+            commandCoordinator.handleQueuedRetryCommand(queuedCmd)
+        }
     }
 
     override fun onTerminate() {

@@ -3,7 +3,9 @@ package com.example.voice
 import android.util.Log
 import com.example.accessibility.JarvisAccessibilityService
 import com.example.ai.ActionExecutionResult
+import com.example.ai.BargeInCommand
 import com.example.ai.ChoiceReply
+import com.example.ai.CloudRequestPriority
 import com.example.ai.DisambiguationKind
 import com.example.ai.DisambiguationOption
 import com.example.ai.JarvisActionType
@@ -18,13 +20,14 @@ import com.example.ai.ScreenSnapshot
 import com.example.ai.SmartScreenAnalyser
 import com.example.ai.TanglishNormalizer
 import com.example.ai.TaskStepEntry
-import com.example.ai.BargeInCommand
+import com.example.ai.TemplateCommandPlanner
 import com.example.data.local.CommandLogEntity
 import com.example.data.prefs.ApiKeyVault
 import com.example.data.prefs.JarvisPreferencesRepository
 import com.example.data.prefs.JarvisSettings
 import com.example.data.prefs.KeyTier
 import com.example.data.repo.AppPackageRepository
+import com.example.data.repo.AppUiKnowledgeRepository
 import com.example.data.repo.ChoiceMemoryRepository
 import com.example.data.repo.CommandHistoryRepository
 import com.example.data.repo.ContactMatch
@@ -57,11 +60,13 @@ class CommandCoordinator(
     private val ttsManager: JarvisTtsManager,
     private val speechListener: SpeechCommandListener,
     private val offlineEngine: OfflineCommandEngine,
+    private val templatePlanner: TemplateCommandPlanner,
     private val localLlmEngine: LocalLlmEngine,
     private val llmLayerManager: LlmLayerManager,
     private val llmPlanner: JarvisLlmPlanner,
     private val deviceExecutor: DeviceActionExecutor,
     private val appRepo: AppPackageRepository,
+    private val appUiKnowledgeRepo: AppUiKnowledgeRepository,
     private val contactRepo: ContactRepository,
     private val choiceMemoryRepo: ChoiceMemoryRepository,
     private val historyRepo: CommandHistoryRepository,
@@ -270,6 +275,18 @@ class CommandCoordinator(
         job.join()
     }
 
+    /**
+     * Triggered automatically by SmartCloudQueue when the earliest exhausted key resets.
+     */
+    suspend fun handleQueuedRetryCommand(commandText: String) {
+        val clean = commandText.trim()
+        if (clean.isEmpty()) return
+        if (pipelineMutex.isLocked) {
+            Log.d(TAG, "Pipeline busy during scheduled retry; will run as text command safely.")
+        }
+        handleTextCommand(clean)
+    }
+
     private suspend fun listenCommandWithOneRetry(settings: JarvisSettings): String? {
         for (attempt in 1..2) {
             stateBus.setPhase(EnginePhase.LISTENING, if (attempt == 1) "Listening (8s)..." else "Listening again (8s)...")
@@ -414,38 +431,35 @@ class CommandCoordinator(
         var lastLayerLabel = ""
         var activePkg = "none"
         var failureMessage: String? = null
+        var spokenLimitOfflineAlready = false
         var engineUsed = ""
         var keyUsedLabel = "On-device"
         var modelUsed = "Rule / Local"
         var workingCommand = command
         var workingNormalized = normResult.normalizedText
 
-        val maxSteps = settings.maxStepsPerCommand.coerceIn(1, 15)
+        var clarificationRound = 0
 
         try {
-            var step = 0
-            while (step < maxSteps) {
+            while (clarificationRound <= 1) {
                 if (!currentCoroutineContext().isActive) break
                 awaitIfPaused()
 
-                stateBus.setPhase(
-                    EnginePhase.PLANNING,
-                    if (step == 0) "Observing & planning..." else "Re-planning step ${step + 1}/$maxSteps..."
-                )
+                stateBus.setPhase(EnginePhase.PLANNING, "Analyzing screen & routing tiers...")
                 touchWatchdog(EnginePhase.PLANNING)
 
                 val accessibility = JarvisAccessibilityService.instance
                 val analysis = SmartScreenAnalyser.analyseScreen(accessibility)
                 val snapshot = analysis.snapshot
                 activePkg = snapshot.packageName
-                lastNodeTreeSnapshot = snapshot.toCompactPrompt()
+                // Ultra-short clickable-only prompt tree (prevents token bloat)
+                lastNodeTreeSnapshot = snapshot.toCompactPrompt(clickableOnly = true)
                 lastLayerLabel = analysis.layerLabel
                 if (analysis.layerUsed == 3 && analysis.visionFallbackBitmap != null) {
                     usedScreenshot = true
                 }
                 logTimeline("SCREEN", "$lastLayerLabel (pkg=$activePkg, nodes=${snapshot.elements.size})", analysis.analysisDurationMs)
 
-                // Publish initial live telemetry even before clicking
                 stateBus.updateLiveAnalysis(
                     SmartScreenAnalyser.buildLiveTelemetry(
                         analysis = analysis,
@@ -455,148 +469,256 @@ class CommandCoordinator(
                     )
                 )
 
-                // 1) Rule Engine fast-path ONLY if whole utterance is one single simple action
-                val rulePlan: JarvisLlmPlan? = if (step == 0 && (settings.offlineFirstMode || settings.offlineOnlyMode)) {
+                // Tier 0: Offline Rule Engine (0 cloud calls)
+                val tier0Plan: JarvisLlmPlan? = if (settings.offlineFirstMode || settings.offlineOnlyMode) {
                     offlineEngine.tryParseOffline(workingCommand, snapshot)
                 } else {
                     null
                 }
 
-                var sentJsonForStep = "Rule Fast-Path"
+                // Tier 1: Deterministic Tanglish/English Template Planner (0 cloud calls)
+                val tier1Plan: JarvisLlmPlan? = if (tier0Plan == null) {
+                    templatePlanner.tryPlan(workingCommand, normResult, activePkg)
+                } else {
+                    null
+                }
+
+                // 10-minute Plan Cache lookup (0 cloud calls)
+                val cachedPlan: JarvisLlmPlan? = if (tier0Plan == null && tier1Plan == null) {
+                    templatePlanner.getCachedPlan(workingNormalized, activePkg)
+                } else {
+                    null
+                }
+
+                var sentJsonForStep = "Zero-Cloud Tier"
                 var rawJsonForStep = ""
                 val liveSettings = prefsRepo.settings.first()
 
                 val plan: JarvisLlmPlan = try {
-                    if (rulePlan != null) {
-                        rawJsonForStep = rulePlan.rawJson
-                        keyUsedLabel = "On-device Rules"
-                        modelUsed = "Offline Rule Engine"
-                        logTimeline("PLAN", "Offline Rule fast-path (${rulePlan.actions.size} step)")
-                        rulePlan
-                    } else if (liveSettings.offlineOnlyMode) {
-                        runLocalFallbackPlan(
-                            command = workingNormalized,
-                            screenPrompt = lastNodeTreeSnapshot,
-                            reasonPrefix = "Offline-only mode"
-                        )?.also {
-                            sentJsonForStep = "Local LiteRT-LM Prompt"
-                            rawJsonForStep = it.rawJson
-                            keyUsedLabel = "On-device LiteRT-LM"
-                            modelUsed = liveSettings.localLlmPresetId
-                            logTimeline("PLAN", "Offline LiteRT-LM (${it.actions.size} step)")
-                        } ?: run {
-                            failureMessage = "Offline-only mode is ON and command wasn't a simple rule; no local model installed."
-                            break
-                        }
-                    } else {
-                        // Check network via ConnectivityManager callback first
-                        val online = llmLayerManager.awaitNetworkOrReturnStatus(1200L)
-                        stateBus.setNetworkOnline(online)
-
-                        val routing = apiKeyVault.getFreeFirstRoutingOrder(
-                            allowPaidApis = liveSettings.allowPaidApis,
-                            dailyCallCap = liveSettings.dailyCallCap,
-                            dailyPaidCallCap = liveSettings.dailyPaidCallCap
-                        )
-
-                        val firstKeyIsPaid = routing.eligibleKeys.firstOrNull()?.tier == KeyTier.PAID
-                        var paidApproved = true
-                        if (online && firstKeyIsPaid && !liveSettings.paidWarningConfirmed) {
-                            paidApproved = askVoiceConfirmation(
-                                "This key may be billed. Continue with paid key?",
-                                liveSettings,
-                                normResult.detectedLanguage
-                            )
-                            if (paidApproved) prefsRepo.setPaidWarningConfirmed(true)
+                    when {
+                        tier0Plan != null -> {
+                            rawJsonForStep = tier0Plan.rawJson
+                            keyUsedLabel = "Tier 0 Rules"
+                            modelUsed = "Offline Rule Engine"
+                            logTimeline("PLAN", "Tier 0 Rules (${tier0Plan.actions.size} steps, 0 cloud)")
+                            tier0Plan
                         }
 
-                        if (!online || !paidApproved || (routing.eligibleKeys.isEmpty() && routing.blockedReason != null)) {
-                            val reason = when {
-                                !online -> "Device is offline"
-                                !paidApproved -> "Paid API declined"
-                                else -> routing.blockedReason ?: "No eligible keys"
-                            }
-                            val localPlan = if (liveSettings.useLocalLlmFallback) {
-                                runLocalFallbackPlan(workingNormalized, lastNodeTreeSnapshot, reason)
-                            } else null
+                        tier1Plan != null -> {
+                            rawJsonForStep = tier1Plan.rawJson
+                            keyUsedLabel = "Tier 1 Template"
+                            modelUsed = "Template + AppUiKnowledge"
+                            logTimeline("PLAN", "Tier 1 Template (${tier1Plan.actions.size} steps, 0 cloud)")
+                            tier1Plan
+                        }
 
-                            if (localPlan != null) {
-                                sentJsonForStep = "$reason -> Local LiteRT-LM"
-                                rawJsonForStep = localPlan.rawJson
-                                keyUsedLabel = "On-device LiteRT-LM"
+                        cachedPlan != null -> {
+                            rawJsonForStep = cachedPlan.rawJson
+                            keyUsedLabel = "10m Plan Cache"
+                            modelUsed = "Cached Plan"
+                            logTimeline("PLAN", "10-min Plan Cache hit (${cachedPlan.actions.size} steps, 0 cloud)")
+                            cachedPlan
+                        }
+
+                        liveSettings.offlineOnlyMode -> {
+                            runLocalFallbackPlan(
+                                command = workingNormalized,
+                                screenPrompt = lastNodeTreeSnapshot,
+                                reasonPrefix = "Offline-only mode"
+                            )?.also {
+                                sentJsonForStep = "Local LiteRT-LM Prompt"
+                                rawJsonForStep = it.rawJson
+                                keyUsedLabel = "Tier 2 LiteRT-LM"
                                 modelUsed = liveSettings.localLlmPresetId
-                                logTimeline("PLAN", "$reason -> Local fallback succeeded")
-                                localPlan
-                            } else {
-                                // Still try Firebase AI or fail gracefully with spoken explanation
-                                failureMessage = "$reason. Add a backup key in API Corner or download the local model."
+                                logTimeline("PLAN", "Tier 2 LiteRT-LM (${it.actions.size} steps)")
+                            } ?: run {
+                                failureMessage = "Offline-only mode is ON and command needs AI; no local model installed."
                                 break
                             }
-                        } else {
-                            val lowConfidence = allResults.any { !it.success } ||
-                                (step >= 1 && snapshot.elements.size < 2)
+                        }
 
-                            val planStart = System.currentTimeMillis()
-                            val cloudRes = llmPlanner.runPlanningWithFallback(
-                                command = workingCommand,
-                                normalizedCommand = workingNormalized,
-                                detectedLanguage = normResult.detectedLanguage,
-                                screenPrompt = lastNodeTreeSnapshot,
-                                installedAppsHint = appRepo.getTopAppHints(40),
-                                stepIndex = step,
-                                previousActionsSummary = allResults.joinToString("; ") {
-                                    "${it.action.action.wireName}(${it.action.target}) -> ${it.detail}"
-                                },
-                                keysInOrder = routing.eligibleKeys,
-                                fallbackScreenshot = analysis.visionFallbackBitmap,
-                                preferStrongerModel = lowConfidence,
-                                preferRaceMode = liveSettings.raceModeEnabled,
-                                timeoutSeconds = if (analysis.visionFallbackBitmap != null) 120L else 15L,
-                                onKeyModelAutoUpdated = { keyId, models, newModel, caps ->
-                                    apiKeyVault.updateModelsForKey(keyId, models, newModel, caps)
-                                },
-                                onKeyCapabilitiesDetected = { keyId, modelId, caps ->
-                                    apiKeyVault.updateModelCapabilities(keyId, modelId, caps)
-                                },
-                                onKeySuccess = { keyId, latencyMs ->
-                                    apiKeyVault.recordSuccess(keyId, latencyMs)
-                                    apiKeyVault.incrementUsageToday(keyId)
-                                },
-                                onKeyHttpFailure = { keyId, isRateLimit, retryAfterMs, isBilling, isInvalid, errorMsg ->
-                                    when {
-                                        isInvalid -> apiKeyVault.markInvalid(keyId, errorMsg)
-                                        isBilling -> apiKeyVault.markNeedsBilling(keyId, errorMsg)
-                                        isRateLimit -> apiKeyVault.markCooldown(keyId, retryAfterMs ?: 60_000L, errorMsg)
-                                        else -> apiKeyVault.recordFailure(keyId, errorMsg)
-                                    }
+                        else -> {
+                            val online = llmLayerManager.awaitNetworkOrReturnStatus(1200L)
+                            stateBus.setNetworkOnline(online)
+
+                            // Round-robin key pool with 80% early-skip & 24h zero-quota lockout
+                            val poolSelection = llmLayerManager.selectPoolForUserCommand(advanceCursor = true)
+
+                            val firstKeyIsPaid = poolSelection.orderedKeys.firstOrNull()?.tier == KeyTier.PAID
+                            var paidApproved = true
+                            if (online && firstKeyIsPaid && !liveSettings.paidWarningConfirmed) {
+                                paidApproved = askVoiceConfirmation(
+                                    "This key may be billed. Continue with paid key?",
+                                    liveSettings,
+                                    normResult.detectedLanguage
+                                )
+                                if (paidApproved) prefsRepo.setPaidWarningConfirmed(true)
+                            }
+
+                            if (!online || !paidApproved || poolSelection.orderedKeys.isEmpty()) {
+                                val reason = when {
+                                    !online -> "Device is offline"
+                                    !paidApproved -> "Paid API declined"
+                                    else -> poolSelection.blockedReason ?: "Cloud pool budget reached"
                                 }
-                            )
-                            val planMs = System.currentTimeMillis() - planStart
-
-                            if (cloudRes.isSuccess) {
-                                val trace = cloudRes.getOrThrow()
-                                sentJsonForStep = trace.sentPromptJson
-                                rawJsonForStep = trace.rawReceivedJson
-                                keyUsedLabel = trace.keyLabelUsed ?: trace.plan.sourceEngine
-                                modelUsed = trace.usedModelId ?: ""
-                                logTimeline("PLAN", "Cloud $keyUsedLabel [$modelUsed] -> ${trace.plan.actions.size} steps", planMs)
-                                trace.plan
-                            } else {
-                                val cloudErr = cloudRes.exceptionOrNull()?.localizedMessage ?: "Cloud APIs failed"
-                                logTimeline("PLAN_ERR", cloudErr, planMs)
                                 val localPlan = if (liveSettings.useLocalLlmFallback) {
-                                    runLocalFallbackPlan(workingNormalized, lastNodeTreeSnapshot, "Cloud failed")
+                                    runLocalFallbackPlan(workingNormalized, lastNodeTreeSnapshot, reason)
                                 } else null
 
                                 if (localPlan != null) {
-                                    sentJsonForStep = "Cloud failed ($cloudErr) -> Local LiteRT-LM"
+                                    sentJsonForStep = "$reason -> Tier 2 LiteRT-LM"
                                     rawJsonForStep = localPlan.rawJson
-                                    keyUsedLabel = "Local Fallback"
+                                    keyUsedLabel = "Tier 2 LiteRT-LM"
                                     modelUsed = liveSettings.localLlmPresetId
+                                    logTimeline("PLAN", "$reason -> Tier 2 local succeeded")
                                     localPlan
                                 } else {
-                                    failureMessage = cloudErr
+                                    if (online && poolSelection.orderedKeys.isEmpty()) {
+                                        val queued = llmLayerManager.cloudQueue.enqueueRetryWhenReset(
+                                            workingCommand,
+                                            poolSelection.earliestResetMs
+                                        )
+                                        spokenLimitOfflineAlready = true
+                                        if (liveSettings.speakResponses) {
+                                            ttsManager.speakAndAwait(
+                                                "Cloud limit reached boss, using offline mode",
+                                                liveSettings.ttsRate,
+                                                normResult.detectedLanguage
+                                            )
+                                        }
+                                        val waitSec = ((queued.nextRetryAtMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(1L)
+                                        failureMessage = "Cloud limit reached boss — using offline mode. Auto-retry queued in ${waitSec}s."
+                                    } else {
+                                        failureMessage = "$reason. Add more free keys or download the offline model."
+                                    }
                                     break
+                                }
+                            } else {
+                                // Strict Rule: Single planning call per command via Semaphore(2) queue, NO screenshots unless Layers 1+2 empty!
+                                val attachScreenshot = if (snapshot.elements.isEmpty()) analysis.visionFallbackBitmap else null
+                                val planStart = System.currentTimeMillis()
+                                val cloudRes = llmLayerManager.cloudQueue.execute(
+                                    priority = CloudRequestPriority.USER_COMMAND,
+                                    poolIsNearBudget = false
+                                ) {
+                                    llmPlanner.runPlanningWithFallback(
+                                        command = workingCommand,
+                                        normalizedCommand = workingNormalized,
+                                        detectedLanguage = normResult.detectedLanguage,
+                                        screenPrompt = lastNodeTreeSnapshot,
+                                        installedAppsHint = appRepo.getTopAppHints(24),
+                                        stepIndex = 0,
+                                        previousActionsSummary = "",
+                                        keysInOrder = poolSelection.orderedKeys,
+                                        fallbackScreenshot = attachScreenshot,
+                                        preferStrongerModel = false,
+                                        preferRaceMode = false,
+                                        timeoutSeconds = if (attachScreenshot != null) 120L else 15L,
+                                        isModelLockedNoFreeQuota = { keyId, modelId ->
+                                            llmLayerManager.quotaEngine.isModelLockedNoFreeQuota(keyId, modelId)
+                                        },
+                                        onKeyZeroFreeQuota = { keyId, modelId, provider, _ ->
+                                            llmLayerManager.quotaEngine.recordZeroFreeQuotaLockout(keyId, modelId, provider)
+                                        },
+                                        onKeyModelAutoUpdated = { keyId, models, newModel, caps ->
+                                            apiKeyVault.updateModelsForKey(keyId, models, newModel, caps)
+                                        },
+                                        onKeyCapabilitiesDetected = { keyId, modelId, caps ->
+                                            apiKeyVault.updateModelCapabilities(keyId, modelId, caps)
+                                        },
+                                        onKeySuccess = { keyId, usedMod, latencyMs, tokIn, tokOut ->
+                                            apiKeyVault.recordSuccess(keyId, latencyMs)
+                                            apiKeyVault.incrementUsageToday(keyId)
+                                            apiKeyVault.keys.value.firstOrNull { it.id == keyId }?.let { entry ->
+                                                llmLayerManager.quotaEngine.recordCloudAttempt(
+                                                    entry = entry,
+                                                    modelId = usedMod,
+                                                    tokensIn = tokIn,
+                                                    tokensOut = tokOut,
+                                                    status = "200 OK",
+                                                    latencyMs = latencyMs,
+                                                    defaultMaxRpm = liveSettings.defaultFreeRpmLimit,
+                                                    defaultMaxRpd = liveSettings.defaultFreeRpdLimit,
+                                                    defaultMaxTpm = liveSettings.defaultFreeTpmLimit,
+                                                    cutoffRatio = liveSettings.quotaCutoffRatio
+                                                )
+                                            }
+                                        },
+                                        onKeyHttpFailure = { keyId, usedMod, isRateLimit, retryAfterMs, isBilling, isInvalid, isZeroQuota, errorMsg ->
+                                            val labelStatus = when {
+                                                isZeroQuota -> "limit:0 (24h lock)"
+                                                isInvalid -> "401/403 Invalid"
+                                                isBilling -> "402 Billing"
+                                                isRateLimit -> "429 Rate Limit"
+                                                else -> "HTTP Error"
+                                            }
+                                            apiKeyVault.keys.value.firstOrNull { it.id == keyId }?.let { entry ->
+                                                llmLayerManager.quotaEngine.recordCloudAttempt(
+                                                    entry = entry,
+                                                    modelId = usedMod,
+                                                    tokensIn = 0,
+                                                    tokensOut = 0,
+                                                    status = labelStatus,
+                                                    latencyMs = 0L,
+                                                    defaultMaxRpm = liveSettings.defaultFreeRpmLimit,
+                                                    defaultMaxRpd = liveSettings.defaultFreeRpdLimit,
+                                                    defaultMaxTpm = liveSettings.defaultFreeTpmLimit,
+                                                    cutoffRatio = liveSettings.quotaCutoffRatio
+                                                )
+                                            }
+                                            when {
+                                                isInvalid -> apiKeyVault.markInvalid(keyId, errorMsg)
+                                                isBilling -> apiKeyVault.markNeedsBilling(keyId, errorMsg)
+                                                isRateLimit -> apiKeyVault.markCooldown(keyId, retryAfterMs ?: 60_000L, errorMsg)
+                                                !isZeroQuota -> apiKeyVault.recordFailure(keyId, errorMsg)
+                                            }
+                                        }
+                                    )
+                                }
+                                val planMs = System.currentTimeMillis() - planStart
+
+                                if (cloudRes.isSuccess) {
+                                    val trace = cloudRes.getOrThrow()
+                                    sentJsonForStep = trace.sentPromptJson
+                                    rawJsonForStep = trace.rawReceivedJson
+                                    keyUsedLabel = trace.keyLabelUsed ?: trace.plan.sourceEngine
+                                    modelUsed = trace.usedModelId ?: ""
+                                    logTimeline("PLAN", "Tier 3 $keyUsedLabel [$modelUsed] -> ${trace.plan.actions.size} steps", planMs)
+                                    // Cache plan for 10 minutes so repeated invocation needs 0 cloud calls
+                                    templatePlanner.cachePlan(workingNormalized, activePkg, trace.plan)
+                                    trace.plan
+                                } else {
+                                    val cloudErr = cloudRes.exceptionOrNull()?.localizedMessage ?: "Cloud APIs failed"
+                                    logTimeline("PLAN_ERR", cloudErr, planMs)
+                                    val localPlan = if (liveSettings.useLocalLlmFallback) {
+                                        runLocalFallbackPlan(workingNormalized, lastNodeTreeSnapshot, "Cloud failed")
+                                    } else null
+
+                                    if (localPlan != null) {
+                                        sentJsonForStep = "Cloud failed ($cloudErr) -> Tier 2 LiteRT-LM"
+                                        rawJsonForStep = localPlan.rawJson
+                                        keyUsedLabel = "Local Fallback"
+                                        modelUsed = liveSettings.localLlmPresetId
+                                        localPlan
+                                    } else {
+                                        val isQuotaErr = cloudErr.contains("limit", true) ||
+                                            cloudErr.contains("429", true) ||
+                                            cloudErr.contains("quota", true)
+                                        if (isQuotaErr) {
+                                            val resetMs = llmLayerManager.quotaEngine.computeEarliestResetMs(apiKeyVault.keys.value)
+                                            llmLayerManager.cloudQueue.enqueueRetryWhenReset(workingCommand, resetMs)
+                                            spokenLimitOfflineAlready = true
+                                            if (liveSettings.speakResponses) {
+                                                ttsManager.speakAndAwait(
+                                                    "Cloud limit reached boss, using offline mode",
+                                                    liveSettings.ttsRate,
+                                                    normResult.detectedLanguage
+                                                )
+                                            }
+                                        }
+                                        failureMessage = cloudErr
+                                        break
+                                    }
                                 }
                             }
                         }
@@ -605,13 +727,13 @@ class CommandCoordinator(
                     analysis.recycleBitmapIfUnused()
                 }
 
-                // If planner asked a clarifying question with no actions yet, ask user cleanly and re-plan!
-                if (plan.clarifyingQuestion.isNotBlank() && plan.actions.isEmpty()) {
+                // Allow 1 clarifying follow-up if planner returned a question with 0 actions
+                if (plan.clarifyingQuestion.isNotBlank() && plan.actions.isEmpty() && clarificationRound == 0) {
                     val clarification = askClarificationVoice(plan.clarifyingQuestion, liveSettings, normResult.detectedLanguage)
                     if (!clarification.isNullOrBlank()) {
                         workingCommand = "$workingCommand ($clarification)"
                         workingNormalized = TanglishNormalizer.normalize(workingCommand).normalizedText
-                        step++
+                        clarificationRound++
                         continue
                     } else {
                         failureMessage = "Cancelled while waiting for clarification."
@@ -620,8 +742,8 @@ class CommandCoordinator(
                 }
 
                 engineUsed = plan.sourceEngine
-                sentPrompts.add("Step ${step + 1}:\n$sentJsonForStep")
-                rawPlans.add("Step ${step + 1}:\n$rawJsonForStep")
+                sentPrompts.add("Plan:\n$sentJsonForStep")
+                rawPlans.add("Plan:\n$rawJsonForStep")
                 finalReply = plan.spokenReply
 
                 stateBus.update {
@@ -637,12 +759,10 @@ class CommandCoordinator(
                     )
                 }
 
-                // Speak robot progress reply softly if non-empty before multi-step UI operations
                 if (plan.actions.size > 1 && finalReply.isNotBlank() && settings.speakResponses) {
                     ttsManager.speakAndAwait(finalReply, settings.ttsRate, normResult.detectedLanguage)
                 }
 
-                var anyStepFailed = false
                 if (plan.actions.isNotEmpty()) {
                     stateBus.setPhase(
                         EnginePhase.EXECUTING,
@@ -650,12 +770,11 @@ class CommandCoordinator(
                     )
                     touchWatchdog(EnginePhase.EXECUTING)
 
-                    for (plannedAction in plan.actions) {
+                    for ((idx, plannedAction) in plan.actions.withIndex()) {
                         if (!currentCoroutineContext().isActive) break
                         awaitIfPaused()
 
                         val actionStart = System.currentTimeMillis()
-                        // Refresh snapshot before screen-bound UI actions after initial steps
                         val freshSnap = if (allResults.isNotEmpty() && JarvisAccessibilityService.instance != null &&
                             plannedAction.action !in setOf(JarvisActionType.WAIT, JarvisActionType.SPEAK)
                         ) {
@@ -688,7 +807,7 @@ class CommandCoordinator(
                         )
                         stepEntries.add(
                             TaskStepEntry(
-                                stepNumber = step + 1,
+                                stepNumber = idx + 1,
                                 engine = engineUsed,
                                 summary = "${plannedAction.action.wireName}: ${result.detail}",
                                 succeeded = result.success,
@@ -704,7 +823,6 @@ class CommandCoordinator(
                         }
 
                         if (!result.success) {
-                            anyStepFailed = true
                             if (result.detail.contains("Cancelled", true) ||
                                 result.detail.contains("App Access Manager", true)
                             ) {
@@ -716,13 +834,8 @@ class CommandCoordinator(
                     }
                 }
 
-                // Single-shot completion rule:
-                // Only re-call planner if a step failed OR plan explicitly set done=false!
-                if (failureMessage != null || (!anyStepFailed && (plan.done || plan.actions.isEmpty()))) {
-                    break
-                }
-                step++
-                delay(420L)
+                // Strictly ONE planning pass per command — NEVER re-call cloud on subsequent steps!
+                break
             }
         } catch (ce: CancellationException) {
             failureMessage = "Task stopped by user."
@@ -753,7 +866,7 @@ class CommandCoordinator(
                     usedScreenshotFallback = usedScreenshot
                 )
             }
-            if (settings.speakResponses) {
+            if (settings.speakResponses && !spokenLimitOfflineAlready) {
                 stateBus.setPhase(EnginePhase.SPEAKING_RESULT, finalError)
                 ttsManager.speakAndAwait(finalError, settings.ttsRate, normResult.detectedLanguage)
             }
@@ -969,7 +1082,7 @@ class CommandCoordinator(
             }
         }
 
-        // 4) Smart Screen Analyser fuzzy tap + low-confidence LLM tie-break + post-click hash verification
+        // 4) Smart Screen Analyser fuzzy tap (strictly 0 cloud calls) + post-click hash verification + AppUiKnowledge save
         val accessibility = JarvisAccessibilityService.instance
         if (accessibility != null && plannedAction.action in setOf(JarvisActionType.TAP_TEXT, JarvisActionType.CLICK)) {
             val targetStr = plannedAction.target.ifBlank { plannedAction.text }
@@ -986,17 +1099,7 @@ class CommandCoordinator(
                 )
 
                 var chosenCandidates = match.candidates
-                // If confidence < 0.6 and 2+ candidates exist, ask LLM to choose best among top 3!
-                if (match.confidence < 0.60f && match.candidates.size >= 2) {
-                    val routing = apiKeyVault.getFreeFirstRoutingOrder(
-                        settings.allowPaidApis, settings.dailyCallCap, settings.dailyPaidCallCap
-                    )
-                    val llmPickIdx = llmPlanner.chooseBestCandidateAmongTop3(targetStr, match.candidates, routing.eligibleKeys)
-                    if (llmPickIdx != null && llmPickIdx in match.candidates.indices) {
-                        val pickedFirst = match.candidates[llmPickIdx]
-                        chosenCandidates = listOf(pickedFirst) + match.candidates.filterNot { it == pickedFirst }
-                    }
-                } else if (match.candidates.size >= 2 &&
+                if (match.candidates.size >= 2 &&
                     !(settings.skipAskStrongMatch && match.confidence > 0.85f && (match.candidates[0].confidence - match.candidates[1].confidence) >= 0.14f)
                 ) {
                     val options = match.candidates.take(5).mapIndexed { idx, c ->
@@ -1014,7 +1117,7 @@ class CommandCoordinator(
                     chosenCandidates = listOf(match.candidates[chosen.index - 1])
                 }
 
-                // Post-click screen hash verification: try candidate 1, verify screen changed; else try next!
+                // Post-click screen hash verification locally (0 cloud calls)
                 val hashBefore = snapshot.treeHash
                 for (cand in chosenCandidates.take(3)) {
                     val tapped = accessibility.tapAtCoordinates(cand.x, cand.y)
@@ -1022,6 +1125,15 @@ class CommandCoordinator(
                     delay(420L)
                     val afterSnap = accessibility.captureCompactScreen()
                     if (afterSnap.treeHash != hashBefore || afterSnap.packageName != snapshot.packageName) {
+                        appUiKnowledgeRepo.recordCoordinateHit(
+                            packageName = snapshot.packageName,
+                            featureKey = "tap_${targetStr.lowercase(Locale.US).take(24)}",
+                            targetLabel = cand.label,
+                            viewId = cand.viewId.orEmpty(),
+                            centerX = cand.x,
+                            centerY = cand.y,
+                            layoutHint = cand.source
+                        )
                         return ActionExecutionResult(
                             plannedAction,
                             true,

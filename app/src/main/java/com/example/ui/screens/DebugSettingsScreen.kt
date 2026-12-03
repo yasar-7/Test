@@ -76,7 +76,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.ai.CloudCallLogEntry
 import com.example.ai.KeyTestResult
+import com.example.ai.QueuedCloudCommand
 import com.example.ai.ScreenSnapshot
 import com.example.ai.SecondOpenReport
 import com.example.ai.TanglishTestOutcome
@@ -112,6 +114,9 @@ fun DebugSettingsScreen(
     secondOpenReport: SecondOpenReport?,
     isSimulatingSecondOpen: Boolean,
     tanglishTestOutcomes: List<TanglishTestOutcome>,
+    cloudCallLedger: List<CloudCallLogEntry>,
+    queuedRetryCommands: List<QueuedCloudCommand>,
+    onResetQuotaCounters: () -> Unit,
     onTestAllKeys: () -> Unit,
     onSimulateSecondOpen: () -> Unit,
     onRunTanglishTests: () -> Unit,
@@ -206,6 +211,9 @@ fun DebugSettingsScreen(
                     secondOpenReport = secondOpenReport,
                     isSimulatingSecondOpen = isSimulatingSecondOpen,
                     tanglishTestOutcomes = tanglishTestOutcomes,
+                    cloudCallLedger = cloudCallLedger,
+                    queuedRetryCommands = queuedRetryCommands,
+                    onResetQuotaCounters = onResetQuotaCounters,
                     onTestAllKeys = onTestAllKeys,
                     onSimulateSecondOpen = onSimulateSecondOpen,
                     onRunTanglishTests = onRunTanglishTests,
@@ -253,6 +261,9 @@ private fun DebugLogsTab(
     secondOpenReport: SecondOpenReport?,
     isSimulatingSecondOpen: Boolean,
     tanglishTestOutcomes: List<TanglishTestOutcome>,
+    cloudCallLedger: List<CloudCallLogEntry>,
+    queuedRetryCommands: List<QueuedCloudCommand>,
+    onResetQuotaCounters: () -> Unit,
     onTestAllKeys: () -> Unit,
     onSimulateSecondOpen: () -> Unit,
     onRunTanglishTests: () -> Unit,
@@ -381,6 +392,109 @@ private fun DebugLogsTab(
                                         text = "${if (out.passed) "✓" else "✗"} \"${out.input}\" ${out.detail}",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = if (out.passed) EmeraldActive else CoralError
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cloud Call Ledger & Queued Auto-Retries + Reset counters
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = PanelSurface),
+                border = BorderStroke(1.dp, GlassBorder),
+                modifier = Modifier.fillMaxWidth().testTag("cloud_call_ledger_card")
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "CLOUD CALL LEDGER (${cloudCallLedger.size})",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = ArcCyan
+                        )
+                        OutlinedButton(
+                            onClick = onResetQuotaCounters,
+                            modifier = Modifier.height(40.dp).testTag("reset_quota_counters_button")
+                        ) {
+                            Text("Reset counters")
+                        }
+                    }
+
+                    if (queuedRetryCommands.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = AmberWarning.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "QUEUED AUTO-RETRIES (${queuedRetryCommands.size})",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = AmberWarning
+                                )
+                                val now = System.currentTimeMillis()
+                                queuedRetryCommands.forEach { q ->
+                                    val waitSec = ((q.nextRetryAtMs - now) / 1000L).coerceAtLeast(1L)
+                                    Text(
+                                        text = "• \"${q.commandText}\" (auto-retry in ${waitSec}s)",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (cloudCallLedger.isEmpty()) {
+                        Text(
+                            text = "No cloud calls recorded yet — Tier 0 Rules & Tier 1 Templates handled commands locally.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+                    } else {
+                        cloudCallLedger.take(20).forEach { entry ->
+                            val statusColor = when {
+                                entry.status == "OK" -> EmeraldActive
+                                entry.status.contains("429") || entry.status.contains("Limit") -> AmberWarning
+                                else -> CoralError
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = PanelElevated,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = "${entry.keyLabel} • ${entry.modelId}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text(
+                                            text = entry.status,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = statusColor
+                                        )
+                                    }
+                                    Text(
+                                        text = "${fmt.format(Date(entry.timestampMs))} • ${entry.totalTokens} tok (${entry.tokensIn}in/${entry.tokensOut}out) • ${entry.latencyMs}ms • Rem: ${entry.remainingRpm} RPM / ${entry.remainingRpd} RPD",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TextSecondary
                                     )
                                 }
                             }
