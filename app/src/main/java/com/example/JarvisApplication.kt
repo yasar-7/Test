@@ -2,12 +2,14 @@ package com.example
 
 import android.app.Application
 import com.example.ai.JarvisLlmPlanner
+import com.example.ai.LlmLayerManager
 import com.example.ai.LocalLlmEngine
 import com.example.ai.OfflineCommandEngine
 import com.example.data.local.JarvisDatabase
 import com.example.data.prefs.ApiKeyVault
 import com.example.data.prefs.JarvisPreferencesRepository
 import com.example.data.repo.AppPackageRepository
+import com.example.data.repo.ChoiceMemoryRepository
 import com.example.data.repo.CommandHistoryRepository
 import com.example.data.repo.ContactRepository
 import com.example.device.DeviceActionExecutor
@@ -21,9 +23,13 @@ class JarvisApplication : Application() {
 
     val database: JarvisDatabase by lazy { JarvisDatabase.getInstance(this) }
 
-    val prefsRepo: JarvisPreferencesRepository by lazy { JarvisPreferencesRepository(this) }
+    val llmLayerManager: LlmLayerManager by lazy { LlmLayerManager.getInstance(this) }
 
-    val apiKeyVault: ApiKeyVault by lazy { ApiKeyVault(this) }
+    val prefsRepo: JarvisPreferencesRepository by lazy { llmLayerManager.prefsRepo }
+
+    val apiKeyVault: ApiKeyVault by lazy { llmLayerManager.keyVault }
+
+    val llmPlanner: JarvisLlmPlanner by lazy { llmLayerManager.planner }
 
     val appPackageRepo: AppPackageRepository by lazy {
         AppPackageRepository(this, database.appPackageDao())
@@ -33,11 +39,19 @@ class JarvisApplication : Application() {
         ContactRepository(this, database.contactAliasDao())
     }
 
+    val choiceMemoryRepo: ChoiceMemoryRepository by lazy {
+        ChoiceMemoryRepository(database.choiceMemoryDao())
+    }
+
     val historyRepo: CommandHistoryRepository by lazy {
         CommandHistoryRepository(database.commandLogDao())
     }
 
-    val ttsManager: JarvisTtsManager by lazy { JarvisTtsManager(this) }
+    val ttsManager: JarvisTtsManager by lazy {
+        JarvisTtsManager(this) { missingLocale ->
+            stateBus.setMissingTtsLocale(missingLocale)
+        }
+    }
 
     val localLlmEngine: LocalLlmEngine by lazy { LocalLlmEngine(this) }
 
@@ -49,8 +63,6 @@ class JarvisApplication : Application() {
         OfflineCommandEngine(appPackageRepo)
     }
 
-    val llmPlanner: JarvisLlmPlanner by lazy { JarvisLlmPlanner() }
-
     val commandCoordinator: CommandCoordinator by lazy {
         CommandCoordinator(
             stateBus = stateBus,
@@ -58,10 +70,12 @@ class JarvisApplication : Application() {
             speechListener = SpeechCommandListener(this),
             offlineEngine = offlineEngine,
             localLlmEngine = localLlmEngine,
+            llmLayerManager = llmLayerManager,
             llmPlanner = llmPlanner,
             deviceExecutor = deviceExecutor,
             appRepo = appPackageRepo,
             contactRepo = contactRepo,
+            choiceMemoryRepo = choiceMemoryRepo,
             historyRepo = historyRepo,
             prefsRepo = prefsRepo,
             apiKeyVault = apiKeyVault

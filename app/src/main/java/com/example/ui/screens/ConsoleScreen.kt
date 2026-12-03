@@ -34,9 +34,12 @@ import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
@@ -46,9 +49,12 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -69,6 +75,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.ai.LocalLlmStatus
+import com.example.ai.PendingDisambiguationState
 import com.example.ai.TaskStepEntry
 import com.example.data.prefs.ApiKeyEntry
 import com.example.data.prefs.JarvisSettings
@@ -99,6 +106,11 @@ fun ConsoleScreen(
     onToggleWakeService: () -> Unit,
     onTriggerVoiceCommand: () -> Unit,
     onStopCurrentTask: () -> Unit,
+    onPauseTask: () -> Unit,
+    onResumeTask: () -> Unit,
+    onSelectDisambiguationOption: (Int) -> Unit,
+    onCancelDisambiguation: () -> Unit,
+    onInstallTtsData: () -> Unit,
     onSubmitTextCommand: (String) -> Unit,
     onSelectListeningMode: (ListeningMode) -> Unit,
     onRequestPermissions: () -> Unit,
@@ -114,10 +126,11 @@ fun ConsoleScreen(
     val clipboard = LocalClipboardManager.current
 
     val activeModelText = activeKey?.selectedModel?.ifBlank { activeKey.provider.defaultModel }
+    val netTag = if (liveState.networkOnline) "" else " • OFFLINE"
     val engineSubtitle = when {
         settings.offlineOnlyMode -> "${settings.listeningMode.title} Mode • 100% Offline • $cachedAppCount apps"
-        activeKey != null -> "${settings.listeningMode.title} Mode • ${activeKey.provider.label} ($activeModelText)"
-        else -> "${settings.listeningMode.title} Mode • Offline / LiteRT-LM • $cachedAppCount apps"
+        activeKey != null -> "${settings.listeningMode.title} Mode • ${activeKey.provider.label} ($activeModelText)$netTag"
+        else -> "${settings.listeningMode.title} Mode • Offline / LiteRT-LM$netTag"
     }
 
     Box(
@@ -147,7 +160,7 @@ fun ConsoleScreen(
                     Text(
                         text = engineSubtitle,
                         style = MaterialTheme.typography.labelMedium,
-                        color = TextSecondary,
+                        color = if (!liveState.networkOnline) AmberWarning else TextSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -160,6 +173,42 @@ fun ConsoleScreen(
             }
 
             Spacer(modifier = Modifier.height(12.dp))
+
+            // Missing TTS language pack banner (Part 5)
+            AnimatedVisibility(visible = liveState.missingTtsLocale != null) {
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = AmberWarning.copy(alpha = 0.14f)),
+                    border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.5f)),
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.Rounded.RecordVoiceOver, contentDescription = null, tint = AmberWarning, modifier = Modifier.size(18.dp))
+                            Text(
+                                text = "${liveState.missingTtsLocale} voice pack not installed for TTS.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AmberWarning
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = onInstallTtsData,
+                            colors = ButtonDefaults.filledTonalButtonColors(containerColor = PanelElevated, contentColor = ArcCyan),
+                            modifier = Modifier.height(36.dp)
+                        ) {
+                            Text("Install")
+                        }
+                    }
+                }
+            }
 
             // Permission Onboarding Card
             AnimatedVisibility(visible = !readiness.coreOnboardingComplete && !settings.onboardingDismissed) {
@@ -250,7 +299,7 @@ fun ConsoleScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center
             ) {
-                if (liveState.phase == EnginePhase.THINKING) {
+                if (liveState.phase == EnginePhase.PLANNING || liveState.phase == EnginePhase.NORMALIZING) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(16.dp),
                         color = ArcCyan,
@@ -267,10 +316,64 @@ fun ConsoleScreen(
                 )
             }
 
-            // Visible Stop Button whenever a multi-step task or voice session is running
-            AnimatedVisibility(visible = liveState.isTaskRunning) {
-                Column {
+            // Normalized Tanglish Preview Pill
+            AnimatedVisibility(
+                visible = liveState.normalizedCommandPreview.isNotBlank() &&
+                    !liveState.normalizedCommandPreview.equals(liveState.lastCommand, ignoreCase = true)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = PanelElevated,
+                    border = BorderStroke(1.dp, ArcCyan.copy(alpha = 0.35f)),
+                    modifier = Modifier.padding(top = 8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(Icons.Rounded.Translate, contentDescription = null, tint = ArcCyan, modifier = Modifier.size(15.dp))
+                        Text(
+                            text = "[${liveState.detectedLanguage.uppercase()}] → ${liveState.normalizedCommandPreview}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary
+                        )
+                    }
+                }
+            }
+
+            // Numbered Voice / UI Disambiguation Card (1..5 options)
+            AnimatedVisibility(visible = liveState.pendingDisambiguation != null) {
+                liveState.pendingDisambiguation?.let { pending ->
                     Spacer(modifier = Modifier.height(12.dp))
+                    DisambiguationChoiceCard(
+                        state = pending,
+                        onSelectOption = onSelectDisambiguationOption,
+                        onCancel = onCancelDisambiguation
+                    )
+                }
+            }
+
+            // Visible Pause/Resume + Stop Button whenever a multi-step task or voice session is running
+            AnimatedVisibility(visible = liveState.isTaskRunning) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = if (liveState.isPaused) onResumeTask else onPauseTask,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.height(52.dp).testTag("pause_resume_task_button")
+                    ) {
+                        Icon(
+                            if (liveState.isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(if (liveState.isPaused) "Resume" else "Pause")
+                    }
+
                     Button(
                         onClick = onStopCurrentTask,
                         colors = ButtonDefaults.buttonColors(
@@ -279,13 +382,13 @@ fun ConsoleScreen(
                         ),
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
-                            .fillMaxWidth()
+                            .weight(1f)
                             .height(52.dp)
                             .testTag("stop_task_button")
                     ) {
                         Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(22.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("STOP TASK (OR SAY \"STOP\")", fontWeight = FontWeight.Bold)
+                        Text("STOP (OR SAY \"STOP/NILLU\")", fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -360,15 +463,17 @@ fun ConsoleScreen(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // Quick Text Command Bar
+            // Quick Text Command Bar (supports English, Tamil & Tanglish)
             OutlinedTextField(
                 value = quickCommand,
                 onValueChange = { quickCommand = it },
                 placeholder = {
                     Text(
-                        text = "Try \"Open YouTube\", \"Message Dad\", \"Flashlight on\"",
+                        text = "English / தமிழ் / Tanglish (e.g. \"Instagram-la cricket search pannu\")",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = TextMuted
+                        color = TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 },
                 leadingIcon = {
@@ -423,7 +528,7 @@ fun ConsoleScreen(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Quick Prompt Suggestions
+            // Quick Prompt Suggestions (English & Tanglish universal tasks)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -431,12 +536,11 @@ fun ConsoleScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 listOf(
+                    "Instagram-la cricket search pannu",
+                    "Appa-ku call pannu",
+                    "Photos open panni beach thedu",
                     "Open YouTube",
-                    "Message Dad",
-                    "Call Amma",
                     "Flashlight on",
-                    "Battery level",
-                    "Volume up",
                     "What is on my screen?"
                 ).forEachIndexed { idx, prompt ->
                     AssistChip(
@@ -459,7 +563,7 @@ fun ConsoleScreen(
                         is LocalLlmStatus.Ready -> "Local LLM (${localLlmStatus.modelName}) loaded • Unloads after 60s idle. Small model is less accurate than cloud API for complex screen tasks."
                         is LocalLlmStatus.Generating -> "Local LLM (${localLlmStatus.modelName}) generating..."
                         is LocalLlmStatus.Loading -> "Loading local LLM (${localLlmStatus.modelName})..."
-                        else -> "Offline fallback active. Note: small local model is less accurate than cloud APIs for complex multi-step UI tasks."
+                        else -> "Offline fallback ready. Small local model is less accurate than cloud APIs for complex multi-step UI tasks."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = TextMuted,
@@ -486,6 +590,56 @@ fun ConsoleScreen(
             }
 
             Spacer(modifier = Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+private fun DisambiguationChoiceCard(
+    state: PendingDisambiguationState,
+    onSelectOption: (Int) -> Unit,
+    onCancel: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = PanelSurface),
+        border = BorderStroke(1.dp, AmberWarning),
+        modifier = Modifier.fillMaxWidth().testTag("console_disambiguation_card")
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = "SELECT OPTION (${state.kind.name}) — SAY \"1..${state.options.size}\" OR TAP",
+                style = MaterialTheme.typography.labelMedium,
+                color = AmberWarning
+            )
+            Text(
+                text = state.prompt,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                state.options.forEachIndexed { idx, option ->
+                    FilterChip(
+                        selected = false,
+                        onClick = { onSelectOption(idx) },
+                        label = {
+                            val sub = if (option.detail.isNotBlank()) " (${option.detail})" else ""
+                            Text("${option.index}. ${option.label}$sub", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = PanelElevated,
+                            labelColor = ArcCyan
+                        ),
+                        modifier = Modifier.fillMaxWidth().testTag("disambig_option_${option.index}")
+                    )
+                }
+            }
+            OutlinedButton(
+                onClick = onCancel,
+                modifier = Modifier.align(Alignment.End)
+            ) {
+                Text("Cancel / Vendam")
+            }
         }
     }
 }
@@ -745,10 +899,17 @@ private fun ExecutionTelemetryCard(liveState: JarvisLiveState) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val engineLabel = buildString {
+                    append(liveState.lastEngineUsed.ifBlank { "TASK STEPS" })
+                    if (liveState.lastModelUsed.isNotBlank()) append(" (${liveState.lastModelUsed})")
+                }
                 Text(
-                    text = liveState.lastEngineUsed.ifBlank { "TASK STEPS" }.uppercase(),
+                    text = engineLabel.uppercase(),
                     style = MaterialTheme.typography.labelMedium,
-                    color = ArcCyan
+                    color = ArcCyan,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
                 Text(
                     text = liveState.screenAnalysisLayer.ifBlank {

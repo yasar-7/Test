@@ -1,24 +1,31 @@
 package com.example.voice
 
-import android.graphics.Bitmap
 import android.util.Log
 import com.example.accessibility.JarvisAccessibilityService
 import com.example.ai.ActionExecutionResult
+import com.example.ai.ChoiceReply
+import com.example.ai.DisambiguationKind
+import com.example.ai.DisambiguationOption
 import com.example.ai.JarvisActionType
 import com.example.ai.JarvisLlmPlan
 import com.example.ai.JarvisLlmPlanner
 import com.example.ai.JarvisPlannedAction
+import com.example.ai.LlmLayerManager
 import com.example.ai.LocalLlmEngine
 import com.example.ai.OfflineCommandEngine
+import com.example.ai.PendingDisambiguationState
 import com.example.ai.ScreenSnapshot
 import com.example.ai.SmartScreenAnalyser
+import com.example.ai.TanglishNormalizer
 import com.example.ai.TaskStepEntry
+import com.example.ai.BargeInCommand
 import com.example.data.local.CommandLogEntity
 import com.example.data.prefs.ApiKeyVault
 import com.example.data.prefs.JarvisPreferencesRepository
 import com.example.data.prefs.JarvisSettings
 import com.example.data.prefs.KeyTier
 import com.example.data.repo.AppPackageRepository
+import com.example.data.repo.ChoiceMemoryRepository
 import com.example.data.repo.CommandHistoryRepository
 import com.example.data.repo.ContactMatch
 import com.example.data.repo.ContactRepository
@@ -27,6 +34,7 @@ import com.example.device.DeviceActionExecutor
 import com.example.state.EnginePhase
 import com.example.state.JarvisStateBus
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,6 +46,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private const val TAG = "CommandCoordinator"
 
@@ -47,10 +58,12 @@ class CommandCoordinator(
     private val speechListener: SpeechCommandListener,
     private val offlineEngine: OfflineCommandEngine,
     private val localLlmEngine: LocalLlmEngine,
+    private val llmLayerManager: LlmLayerManager,
     private val llmPlanner: JarvisLlmPlanner,
     private val deviceExecutor: DeviceActionExecutor,
     private val appRepo: AppPackageRepository,
     private val contactRepo: ContactRepository,
+    private val choiceMemoryRepo: ChoiceMemoryRepository,
     private val historyRepo: CommandHistoryRepository,
     private val prefsRepo: JarvisPreferencesRepository,
     private val apiKeyVault: ApiKeyVault
@@ -59,83 +72,139 @@ class CommandCoordinator(
     private val pipelineMutex = Mutex()
     private var wakeEngineRef: WakeWordEngine? = null
     private var activeTaskJob: Job? = null
+    private var watchdogJob: Job? = null
+
+    @Volatile
+    private var lastActivityTimestampMs: Long = System.currentTimeMillis()
+    @Volatile
+    private var pendingUiChoiceDeferred: CompletableDeferred<Int?>? = null
+    @Volatile
+    private var pauseGateDeferred: CompletableDeferred<Unit>? = null
 
     fun attachWakeEngine(engine: WakeWordEngine?) {
         wakeEngineRef = engine
     }
 
-    fun stopCurrentTask() {
+    private fun touchWatchdog(phase: EnginePhase) {
+        lastActivityTimestampMs = System.currentTimeMillis()
+        if (phase == EnginePhase.IDLE_WAKEWORD || phase == EnginePhase.STANDBY) {
+            watchdogJob?.cancel()
+            watchdogJob = null
+            return
+        }
+        if (watchdogJob?.isActive != true) {
+            watchdogJob = coordinatorScope.launch {
+                while (isActive) {
+                    delay(4000L)
+                    val curPhase = stateBus.state.value.phase
+                    if (curPhase == EnginePhase.IDLE_WAKEWORD || curPhase == EnginePhase.STANDBY || curPhase == EnginePhase.ERROR) {
+                        break
+                    }
+                    // Watchdog triggers if idle for 20s in a transient state without activity
+                    if (System.currentTimeMillis() - lastActivityTimestampMs > 20_000L && !stateBus.state.value.isPaused) {
+                        Log.w(TAG, "20s watchdog reset from stuck phase $curPhase -> IDLE_WAKEWORD")
+                        stopCurrentTask("Reset to idle after 20s timeout")
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    fun selectDisambiguationOptionFromUi(zeroBasedIndex: Int) {
+        pendingUiChoiceDeferred?.complete(zeroBasedIndex)
+    }
+
+    fun cancelDisambiguationFromUi() {
+        pendingUiChoiceDeferred?.complete(null)
+    }
+
+    fun pauseExecution() {
+        if (pauseGateDeferred == null) {
+            pauseGateDeferred = CompletableDeferred()
+        }
+        stateBus.update { it.copy(isPaused = true, statusDetail = "Paused by user") }
+    }
+
+    fun resumeExecution() {
+        pauseGateDeferred?.complete(Unit)
+        pauseGateDeferred = null
+        stateBus.update { it.copy(isPaused = false, statusDetail = "Resuming...") }
+    }
+
+    fun stopCurrentTask(reason: String = "Stopped by user") {
+        pendingUiChoiceDeferred?.complete(null)
+        pauseGateDeferred?.complete(Unit)
+        pauseGateDeferred = null
         val job = activeTaskJob
         if (job != null && job.isActive) {
             job.cancel()
         }
         activeTaskJob = null
+        watchdogJob?.cancel()
+        watchdogJob = null
         ttsManager.stopSpeaking()
+        wakeEngineRef?.setPausedForCommand(false)
         stateBus.update {
             it.copy(
                 isTaskRunning = false,
-                phase = if (it.serviceRunning) EnginePhase.WAKE_LISTENING else EnginePhase.STANDBY,
-                statusDetail = "Stopped by user",
+                isPaused = false,
+                pendingDisambiguation = null,
+                phase = if (it.serviceRunning) EnginePhase.IDLE_WAKEWORD else EnginePhase.STANDBY,
+                statusDetail = reason,
                 micAudioLevel = 0f
             )
         }
     }
 
-    private fun isStopVoiceCommand(text: String): Boolean {
-        val l = text.lowercase().trim()
-        return l in setOf("stop", "jarvis stop", "cancel", "abort", "stop task", "never mind")
-    }
-
     suspend fun handleWakeAndListen(trailingCommand: String = "") {
-        // Allow speaking "stop" right after "Hey Jarvis" to cancel a running task
-        if (isStopVoiceCommand(trailingCommand)) {
-            stopCurrentTask()
-            return
+        when (TanglishNormalizer.parseBargeInCommand(trailingCommand)) {
+            BargeInCommand.STOP, BargeInCommand.CANCEL -> {
+                stopCurrentTask()
+                return
+            }
+            BargeInCommand.PAUSE -> {
+                pauseExecution()
+                return
+            }
+            BargeInCommand.CONTINUE -> {
+                resumeExecution()
+                return
+            }
+            BargeInCommand.REPEAT -> {
+                val last = ttsManager.lastSpokenText
+                if (last.isNotBlank()) ttsManager.speakAndAwait(last)
+                return
+            }
+            else -> {}
         }
 
         val job = coordinatorScope.launch {
             pipelineMutex.withLock {
                 val settings = prefsRepo.settings.first()
-                wakeEngineRef?.setPausedForCommand(true)
+                stateBus.setPhase(EnginePhase.WAKE_DETECTED, "Wake phrase detected")
+                touchWatchdog(EnginePhase.WAKE_DETECTED)
+                wakeEngineRef?.stopAndReleaseSynchronously()
+
                 try {
-                    stateBus.setPhase(EnginePhase.GREETING, "I hear you, boss")
+                    stateBus.setPhase(EnginePhase.SPEAKING_ACK, "I hear you boss")
+                    touchWatchdog(EnginePhase.SPEAKING_ACK)
                     WakeChimePlayer.playChime()
                     if (settings.speakResponses) {
-                        ttsManager.speakAndAwait("I hear you, boss", speechRate = settings.ttsRate)
+                        // Strict Main-thread onDone completion before SpeechRecognizer starts
+                        ttsManager.speakAndAwait("I hear you boss", speechRate = settings.ttsRate)
                     }
 
                     if (trailingCommand.isNotBlank()) {
-                        executeCommandInternal(trailingCommand, settings)
+                        runCommandLoopWithContinuousFollowup(trailingCommand, settings, allowContinuous = true)
                         return@withLock
                     }
 
-                    stateBus.setPhase(EnginePhase.LISTENING_COMMAND, "Listening for command...")
-                    val speechResult = speechListener.listenOnce(
-                        preferOffline = settings.preferOfflineSpeech,
-                        timeoutMs = 10_000L,
-                        onRmsLevel = { stateBus.setAudioLevel(it) }
-                    )
-
-                    val transcript = speechResult.getOrNull()
-                    if (transcript.isNullOrBlank()) {
-                        val err = speechResult.exceptionOrNull()?.message ?: "Didn't hear a command."
-                        stateBus.setPhase(EnginePhase.ERROR, err)
-                        if (settings.speakResponses) {
-                            ttsManager.speakAndAwait(err, settings.ttsRate)
-                        }
-                        delay(1200L)
-                        restoreIdlePhase(settings)
-                        return@withLock
-                    }
-
-                    if (isStopVoiceCommand(transcript)) {
-                        stopCurrentTask()
-                        return@withLock
-                    }
-
-                    executeCommandInternal(transcript, settings)
+                    val transcript = listenCommandWithOneRetry(settings) ?: return@withLock
+                    runCommandLoopWithContinuousFollowup(transcript, settings, allowContinuous = true)
                 } finally {
                     wakeEngineRef?.setPausedForCommand(false)
+                    touchWatchdog(EnginePhase.IDLE_WAKEWORD)
                 }
             }
         }
@@ -147,38 +216,20 @@ class CommandCoordinator(
         val job = coordinatorScope.launch {
             pipelineMutex.withLock {
                 val settings = prefsRepo.settings.first()
-                wakeEngineRef?.setPausedForCommand(true)
+                wakeEngineRef?.stopAndReleaseSynchronously()
                 try {
-                    stateBus.setPhase(EnginePhase.GREETING, "I hear you, boss")
+                    stateBus.setPhase(EnginePhase.SPEAKING_ACK, "I hear you boss")
+                    touchWatchdog(EnginePhase.SPEAKING_ACK)
                     WakeChimePlayer.playChime()
                     if (settings.speakResponses) {
-                        ttsManager.speakAndAwait("I hear you, boss", speechRate = settings.ttsRate)
+                        ttsManager.speakAndAwait("I hear you boss", speechRate = settings.ttsRate)
                     }
 
-                    stateBus.setPhase(EnginePhase.LISTENING_COMMAND, "Listening for command...")
-                    val speechResult = speechListener.listenOnce(
-                        preferOffline = settings.preferOfflineSpeech,
-                        timeoutMs = 10_000L,
-                        onRmsLevel = { stateBus.setAudioLevel(it) }
-                    )
-
-                    val transcript = speechResult.getOrNull()
-                    if (transcript.isNullOrBlank()) {
-                        val err = speechResult.exceptionOrNull()?.message ?: "No speech detected."
-                        stateBus.setPhase(EnginePhase.ERROR, err)
-                        delay(1400L)
-                        restoreIdlePhase(settings)
-                        return@withLock
-                    }
-
-                    if (isStopVoiceCommand(transcript)) {
-                        stopCurrentTask()
-                        return@withLock
-                    }
-
-                    executeCommandInternal(transcript, settings)
+                    val transcript = listenCommandWithOneRetry(settings) ?: return@withLock
+                    runCommandLoopWithContinuousFollowup(transcript, settings, allowContinuous = true)
                 } finally {
                     wakeEngineRef?.setPausedForCommand(false)
+                    touchWatchdog(EnginePhase.IDLE_WAKEWORD)
                 }
             }
         }
@@ -189,42 +240,159 @@ class CommandCoordinator(
     suspend fun handleTextCommand(commandText: String) {
         val cleaned = commandText.trim()
         if (cleaned.isEmpty()) return
-        if (isStopVoiceCommand(cleaned)) {
-            stopCurrentTask()
-            return
+        when (TanglishNormalizer.parseBargeInCommand(cleaned)) {
+            BargeInCommand.STOP, BargeInCommand.CANCEL -> {
+                stopCurrentTask()
+                return
+            }
+            BargeInCommand.PAUSE -> {
+                pauseExecution()
+                return
+            }
+            BargeInCommand.CONTINUE -> {
+                resumeExecution()
+                return
+            }
+            else -> {}
         }
+
         val job = coordinatorScope.launch {
             pipelineMutex.withLock {
                 val settings = prefsRepo.settings.first()
-                executeCommandInternal(cleaned, settings)
+                try {
+                    runCommandLoopWithContinuousFollowup(cleaned, settings, allowContinuous = false)
+                } finally {
+                    touchWatchdog(EnginePhase.IDLE_WAKEWORD)
+                }
             }
         }
         activeTaskJob = job
         job.join()
     }
 
-    private suspend fun executeCommandInternal(command: String, settings: JarvisSettings) {
+    private suspend fun listenCommandWithOneRetry(settings: JarvisSettings): String? {
+        for (attempt in 1..2) {
+            stateBus.setPhase(EnginePhase.LISTENING, if (attempt == 1) "Listening (8s)..." else "Listening again (8s)...")
+            touchWatchdog(EnginePhase.LISTENING)
+            val speechResult = speechListener.listenOnce(
+                preferOffline = settings.preferOfflineSpeech,
+                languageMode = settings.voiceLanguageMode,
+                timeoutMs = 8_000L,
+                onRmsLevel = { stateBus.setAudioLevel(it) }
+            )
+            val heard = speechResult.getOrNull()?.trim().orEmpty()
+            if (heard.isNotEmpty()) {
+                when (TanglishNormalizer.parseBargeInCommand(heard)) {
+                    BargeInCommand.STOP, BargeInCommand.CANCEL -> {
+                        stopCurrentTask()
+                        return null
+                    }
+                    else -> return heard
+                }
+            }
+            if (attempt == 1) {
+                if (settings.speakResponses) {
+                    stateBus.setPhase(EnginePhase.SPEAKING_ACK, "I did not catch that, boss")
+                    ttsManager.speakAndAwait("I did not catch that, boss", settings.ttsRate)
+                }
+            } else {
+                val err = speechResult.exceptionOrNull()?.message ?: "Didn't catch a command."
+                stateBus.setPhase(EnginePhase.ERROR, err)
+                if (settings.speakResponses) {
+                    ttsManager.speakAndAwait(err, settings.ttsRate)
+                }
+                delay(900L)
+                restoreIdlePhase(settings)
+                return null
+            }
+        }
+        return null
+    }
+
+    private suspend fun runCommandLoopWithContinuousFollowup(
+        initialCommand: String,
+        settings: JarvisSettings,
+        allowContinuous: Boolean
+    ) {
+        var nextCmd: String? = initialCommand
+        var turns = 0
+        while (!nextCmd.isNullOrBlank() && turns < 4 && currentCoroutineContext().isActive) {
+            val succeeded = executeCommandInternal(nextCmd, settings)
+            turns++
+            if (!allowContinuous || !succeeded || !currentCoroutineContext().isActive) break
+
+            // 8-second continuous follow-up listening window ("Next boss?")
+            stateBus.setPhase(EnginePhase.CONTINUOUS_LISTEN, "Next boss? Listening 8s...")
+            touchWatchdog(EnginePhase.CONTINUOUS_LISTEN)
+            if (settings.speakResponses) {
+                ttsManager.speakAndAwait("Next boss?", settings.ttsRate)
+            }
+            val followup = speechListener.listenOnce(
+                preferOffline = settings.preferOfflineSpeech,
+                languageMode = settings.voiceLanguageMode,
+                timeoutMs = 8_000L,
+                onRmsLevel = { stateBus.setAudioLevel(it) }
+            ).getOrNull()?.trim().orEmpty()
+
+            if (followup.isEmpty() || TanglishNormalizer.parseBargeInCommand(followup) in setOf(BargeInCommand.STOP, BargeInCommand.CANCEL)) {
+                break
+            }
+            nextCmd = followup
+        }
+        restoreIdlePhase(settings)
+    }
+
+    private suspend fun executeCommandInternal(command: String, settings: JarvisSettings): Boolean {
         val startTime = System.currentTimeMillis()
+        val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+        val timeline = mutableListOf<String>()
+        fun logTimeline(stage: String, detail: String, durMs: Long = 0L) {
+            val stamp = timeFmt.format(Date())
+            val suffix = if (durMs > 0L) " (${durMs}ms)" else ""
+            timeline.add("[$stamp] $stage: $detail$suffix")
+        }
+
+        // Wait until LLM layer has finished loading EncryptedSharedPreferences & DataStore
+        llmLayerManager.ensureInitialized()
         try {
             appRepo.ensureIndexed()
         } catch (e: Exception) {
             Log.w(TAG, "ensureIndexed warning", e)
         }
 
-        // Migrate any legacy single key into EncryptedSharedPreferences vault automatically
-        apiKeyVault.migrateLegacyKeyIfNeeded(
-            legacyKey = settings.customGeminiApiKey,
-            legacyProvider = settings.aiProvider,
-            legacyModel = settings.customModelId,
-            legacyBaseUrl = settings.customBaseUrl
-        )
+        // Handle explicit barge-in commands even if typed/spoken directly
+        when (TanglishNormalizer.parseBargeInCommand(command)) {
+            BargeInCommand.STOP, BargeInCommand.CANCEL -> {
+                stopCurrentTask()
+                return true
+            }
+            BargeInCommand.GO_BACK -> {
+                JarvisAccessibilityService.instance?.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+                if (settings.speakResponses) ttsManager.speakAndAwait("Going back, boss.", settings.ttsRate)
+                return true
+            }
+            BargeInCommand.REPEAT -> {
+                val prev = ttsManager.lastSpokenText.ifBlank { "Nothing repeated yet, boss." }
+                if (settings.speakResponses) ttsManager.speakAndAwait(prev, settings.ttsRate)
+                return true
+            }
+            else -> {}
+        }
+
+        stateBus.setPhase(EnginePhase.NORMALIZING, "Understanding Tanglish / Tamil...")
+        touchWatchdog(EnginePhase.NORMALIZING)
+        val normResult = TanglishNormalizer.normalize(command)
+        logTimeline("NORMALIZING", "lang=${normResult.detectedLanguage} norm=\"${normResult.normalizedText}\"")
 
         stateBus.update {
             it.copy(
                 isTaskRunning = true,
                 lastCommand = command,
+                normalizedCommandPreview = normResult.normalizedText,
+                detectedLanguage = normResult.detectedLanguage,
                 lastExecutions = emptyList(),
                 taskSteps = emptyList(),
+                pendingDisambiguation = null,
                 lastError = null,
                 lastSentPromptJson = "",
                 lastRawJson = "",
@@ -237,6 +405,9 @@ class CommandCoordinator(
         val stepEntries = mutableListOf<TaskStepEntry>()
         val rawPlans = mutableListOf<String>()
         val sentPrompts = mutableListOf<String>()
+        val candidatesSummaryList = mutableListOf<String>()
+        val userChoicesList = mutableListOf<String>()
+
         var lastNodeTreeSnapshot = ""
         var finalReply = ""
         var usedScreenshot = false
@@ -244,17 +415,24 @@ class CommandCoordinator(
         var activePkg = "none"
         var failureMessage: String? = null
         var engineUsed = ""
+        var keyUsedLabel = "On-device"
+        var modelUsed = "Rule / Local"
+        var workingCommand = command
+        var workingNormalized = normResult.normalizedText
 
         val maxSteps = settings.maxStepsPerCommand.coerceIn(1, 15)
 
         try {
-            for (step in 0 until maxSteps) {
+            var step = 0
+            while (step < maxSteps) {
                 if (!currentCoroutineContext().isActive) break
+                awaitIfPaused()
 
                 stateBus.setPhase(
-                    EnginePhase.THINKING,
-                    if (step == 0) "Observing screen & thinking..." else "Thinking (step ${step + 1}/$maxSteps)..."
+                    EnginePhase.PLANNING,
+                    if (step == 0) "Observing & planning..." else "Re-planning step ${step + 1}/$maxSteps..."
                 )
+                touchWatchdog(EnginePhase.PLANNING)
 
                 val accessibility = JarvisAccessibilityService.instance
                 val analysis = SmartScreenAnalyser.analyseScreen(accessibility)
@@ -265,46 +443,56 @@ class CommandCoordinator(
                 if (analysis.layerUsed == 3 && analysis.visionFallbackBitmap != null) {
                     usedScreenshot = true
                 }
+                logTimeline("SCREEN", "$lastLayerLabel (pkg=$activePkg, nodes=${snapshot.elements.size})", analysis.analysisDurationMs)
 
-                // Hybrid Routing:
-                // 1) Cheapest Layer: Simple commands run locally through deterministic rules first (0ms, 0 cost)
+                // Publish initial live telemetry even before clicking
+                stateBus.updateLiveAnalysis(
+                    SmartScreenAnalyser.buildLiveTelemetry(
+                        analysis = analysis,
+                        queryTarget = workingNormalized,
+                        keyUsedLabel = keyUsedLabel,
+                        modelUsed = modelUsed
+                    )
+                )
+
+                // 1) Rule Engine fast-path ONLY if whole utterance is one single simple action
                 val rulePlan: JarvisLlmPlan? = if (step == 0 && (settings.offlineFirstMode || settings.offlineOnlyMode)) {
-                    offlineEngine.tryParseOffline(command, snapshot)
+                    offlineEngine.tryParseOffline(workingCommand, snapshot)
                 } else {
                     null
                 }
 
-                var sentJsonForStep = "Rule Engine (Offline)"
+                var sentJsonForStep = "Rule Fast-Path"
                 var rawJsonForStep = ""
+                val liveSettings = prefsRepo.settings.first()
 
                 val plan: JarvisLlmPlan = try {
                     if (rulePlan != null) {
                         rawJsonForStep = rulePlan.rawJson
+                        keyUsedLabel = "On-device Rules"
+                        modelUsed = "Offline Rule Engine"
+                        logTimeline("PLAN", "Offline Rule fast-path (${rulePlan.actions.size} step)")
                         rulePlan
-                    } else if (settings.offlineOnlyMode) {
-                        // Try on-device LiteRT-LM model when 100% offline mode is ON
-                        val localPath = localLlmEngine.resolveBestInstalledModelPath(settings.localLlmModelPath)
-                        if (localPath != null && settings.useLocalLlmFallback) {
-                            val localRes = localLlmEngine.planCommand(
-                                modelPath = localPath,
-                                command = command,
-                                screenPrompt = lastNodeTreeSnapshot,
-                                installedAppsHint = appRepo.getTopAppHints(25)
-                            )
-                            localRes.getOrElse { err ->
-                                failureMessage = err.localizedMessage ?: "Offline model failed"
-                                null
-                            }?.also {
-                                sentJsonForStep = "Local LiteRT-LM Prompt:\n$command\n$lastNodeTreeSnapshot"
-                                rawJsonForStep = it.rawJson
-                            } ?: break
-                        } else {
-                            failureMessage = "Offline rules didn't match \"$command\" and no local .litertlm model is downloaded yet."
+                    } else if (liveSettings.offlineOnlyMode) {
+                        runLocalFallbackPlan(
+                            command = workingNormalized,
+                            screenPrompt = lastNodeTreeSnapshot,
+                            reasonPrefix = "Offline-only mode"
+                        )?.also {
+                            sentJsonForStep = "Local LiteRT-LM Prompt"
+                            rawJsonForStep = it.rawJson
+                            keyUsedLabel = "On-device LiteRT-LM"
+                            modelUsed = liveSettings.localLlmPresetId
+                            logTimeline("PLAN", "Offline LiteRT-LM (${it.actions.size} step)")
+                        } ?: run {
+                            failureMessage = "Offline-only mode is ON and command wasn't a simple rule; no local model installed."
                             break
                         }
                     } else {
-                        // 2) Free-First Cloud Routing (FREE priority -> UNKNOWN -> PAID if explicitly allowed)
-                        val liveSettings = prefsRepo.settings.first()
+                        // Check network via ConnectivityManager callback first
+                        val online = llmLayerManager.awaitNetworkOrReturnStatus(1200L)
+                        stateBus.setNetworkOnline(online)
+
                         val routing = apiKeyVault.getFreeFirstRoutingOrder(
                             allowPaidApis = liveSettings.allowPaidApis,
                             dailyCallCap = liveSettings.dailyCallCap,
@@ -313,64 +501,48 @@ class CommandCoordinator(
 
                         val firstKeyIsPaid = routing.eligibleKeys.firstOrNull()?.tier == KeyTier.PAID
                         var paidApproved = true
-                        if (firstKeyIsPaid && !liveSettings.paidWarningConfirmed) {
+                        if (online && firstKeyIsPaid && !liveSettings.paidWarningConfirmed) {
                             paidApproved = askVoiceConfirmation(
-                                "This key may be billed. Only a paid API key is currently available. Should I continue?",
-                                liveSettings
+                                "This key may be billed. Continue with paid key?",
+                                liveSettings,
+                                normResult.detectedLanguage
                             )
-                            if (paidApproved) {
-                                prefsRepo.setPaidWarningConfirmed(true)
-                            }
+                            if (paidApproved) prefsRepo.setPaidWarningConfirmed(true)
                         }
 
-                        if (!paidApproved || (routing.eligibleKeys.isEmpty() && routing.blockedReason != null)) {
-                            val reason = if (!paidApproved) {
-                                "Paid API usage declined by user."
-                            } else {
-                                routing.blockedReason ?: "No eligible API keys."
+                        if (!online || !paidApproved || (routing.eligibleKeys.isEmpty() && routing.blockedReason != null)) {
+                            val reason = when {
+                                !online -> "Device is offline"
+                                !paidApproved -> "Paid API declined"
+                                else -> routing.blockedReason ?: "No eligible keys"
                             }
-                            if (routing.allFreeOnCooldown && liveSettings.speakResponses) {
-                                ttsManager.speakAndAwait(
-                                    "All free API keys are on cooldown. Switching to local model.",
-                                    liveSettings.ttsRate
-                                )
-                            } else if (liveSettings.speakResponses && reason.contains("cooldown", true)) {
-                                ttsManager.speakAndAwait(reason, liveSettings.ttsRate)
-                            }
+                            val localPlan = if (liveSettings.useLocalLlmFallback) {
+                                runLocalFallbackPlan(workingNormalized, lastNodeTreeSnapshot, reason)
+                            } else null
 
-                            val localPath = if (liveSettings.useLocalLlmFallback) {
-                                localLlmEngine.resolveBestInstalledModelPath(liveSettings.localLlmModelPath)
+                            if (localPlan != null) {
+                                sentJsonForStep = "$reason -> Local LiteRT-LM"
+                                rawJsonForStep = localPlan.rawJson
+                                keyUsedLabel = "On-device LiteRT-LM"
+                                modelUsed = liveSettings.localLlmPresetId
+                                logTimeline("PLAN", "$reason -> Local fallback succeeded")
+                                localPlan
                             } else {
-                                null
-                            }
-                            if (localPath != null) {
-                                stateBus.setPhase(EnginePhase.THINKING, "$reason Using local model...")
-                                val localRes = localLlmEngine.planCommand(
-                                    modelPath = localPath,
-                                    command = command,
-                                    screenPrompt = lastNodeTreeSnapshot,
-                                    installedAppsHint = appRepo.getTopAppHints(25)
-                                )
-                                localRes.getOrElse { err ->
-                                    failureMessage = "$reason Local model fallback error: ${err.localizedMessage}"
-                                    null
-                                }?.also {
-                                    sentJsonForStep = "$reason -> Local LiteRT-LM"
-                                    rawJsonForStep = it.rawJson
-                                } ?: break
-                            } else {
-                                failureMessage = "$reason Add/enable a free key or install a local model."
+                                // Still try Firebase AI or fail gracefully with spoken explanation
+                                failureMessage = "$reason. Add a backup key in API Corner or download the local model."
                                 break
                             }
                         } else {
-                            // Low confidence triggers stronger model escalation (e.g. previous step failed or empty OCR/tree)
                             val lowConfidence = allResults.any { !it.success } ||
                                 (step >= 1 && snapshot.elements.size < 2)
 
-                            val cloudRes = llmPlanner.planWithMultiKeyFallback(
-                                command = command,
+                            val planStart = System.currentTimeMillis()
+                            val cloudRes = llmPlanner.runPlanningWithFallback(
+                                command = workingCommand,
+                                normalizedCommand = workingNormalized,
+                                detectedLanguage = normResult.detectedLanguage,
                                 screenPrompt = lastNodeTreeSnapshot,
-                                installedAppsHint = appRepo.getTopAppHints(limit = 40),
+                                installedAppsHint = appRepo.getTopAppHints(40),
                                 stepIndex = step,
                                 previousActionsSummary = allResults.joinToString("; ") {
                                     "${it.action.action.wireName}(${it.action.target}) -> ${it.detail}"
@@ -378,67 +550,50 @@ class CommandCoordinator(
                                 keysInOrder = routing.eligibleKeys,
                                 fallbackScreenshot = analysis.visionFallbackBitmap,
                                 preferStrongerModel = lowConfidence,
+                                preferRaceMode = liveSettings.raceModeEnabled,
+                                timeoutSeconds = if (analysis.visionFallbackBitmap != null) 120L else 15L,
                                 onKeyModelAutoUpdated = { keyId, models, newModel, caps ->
                                     apiKeyVault.updateModelsForKey(keyId, models, newModel, caps)
                                 },
                                 onKeyCapabilitiesDetected = { keyId, modelId, caps ->
                                     apiKeyVault.updateModelCapabilities(keyId, modelId, caps)
                                 },
-                                onKeyHttpFailure = { keyId, isRateLimit, retryAfterMs, isBilling, errorMsg ->
+                                onKeySuccess = { keyId, latencyMs ->
+                                    apiKeyVault.recordSuccess(keyId, latencyMs)
+                                    apiKeyVault.incrementUsageToday(keyId)
+                                },
+                                onKeyHttpFailure = { keyId, isRateLimit, retryAfterMs, isBilling, isInvalid, errorMsg ->
                                     when {
+                                        isInvalid -> apiKeyVault.markInvalid(keyId, errorMsg)
                                         isBilling -> apiKeyVault.markNeedsBilling(keyId, errorMsg)
                                         isRateLimit -> apiKeyVault.markCooldown(keyId, retryAfterMs ?: 60_000L, errorMsg)
-                                        else -> apiKeyVault.recordKeyError(keyId, errorMsg)
+                                        else -> apiKeyVault.recordFailure(keyId, errorMsg)
                                     }
                                 }
                             )
+                            val planMs = System.currentTimeMillis() - planStart
 
                             if (cloudRes.isSuccess) {
                                 val trace = cloudRes.getOrThrow()
-                                trace.keyEntryIdUsed?.let { usedId ->
-                                    apiKeyVault.incrementUsageToday(usedId)
-                                }
                                 sentJsonForStep = trace.sentPromptJson
                                 rawJsonForStep = trace.rawReceivedJson
+                                keyUsedLabel = trace.keyLabelUsed ?: trace.plan.sourceEngine
+                                modelUsed = trace.usedModelId ?: ""
+                                logTimeline("PLAN", "Cloud $keyUsedLabel [$modelUsed] -> ${trace.plan.actions.size} steps", planMs)
                                 trace.plan
                             } else {
-                                // Check whether all free keys are now on cooldown after retries/failures
-                                val postRouting = apiKeyVault.getFreeFirstRoutingOrder(
-                                    allowPaidApis = liveSettings.allowPaidApis,
-                                    dailyCallCap = liveSettings.dailyCallCap,
-                                    dailyPaidCallCap = liveSettings.dailyPaidCallCap
-                                )
-                                val cloudErr = cloudRes.exceptionOrNull()?.localizedMessage ?: "Cloud API failed"
-                                val localPath = if (liveSettings.useLocalLlmFallback) {
-                                    localLlmEngine.resolveBestInstalledModelPath(liveSettings.localLlmModelPath)
-                                } else {
-                                    null
-                                }
-                                if (postRouting.allFreeOnCooldown && liveSettings.speakResponses) {
-                                    ttsManager.speakAndAwait(
-                                        if (localPath != null) {
-                                            "All free API keys are on cooldown. Falling back to local model."
-                                        } else {
-                                            "All free API keys are on cooldown."
-                                        },
-                                        liveSettings.ttsRate
-                                    )
-                                }
-                                if (localPath != null) {
-                                    stateBus.setPhase(EnginePhase.THINKING, "Cloud failed, using local mini LLM...")
-                                    val localRes = localLlmEngine.planCommand(
-                                        modelPath = localPath,
-                                        command = command,
-                                        screenPrompt = lastNodeTreeSnapshot,
-                                        installedAppsHint = appRepo.getTopAppHints(25)
-                                    )
-                                    localRes.getOrElse {
-                                        failureMessage = cloudErr
-                                        null
-                                    }?.also {
-                                        sentJsonForStep = "Cloud Fallback ($cloudErr) -> Local LiteRT-LM"
-                                        rawJsonForStep = it.rawJson
-                                    } ?: break
+                                val cloudErr = cloudRes.exceptionOrNull()?.localizedMessage ?: "Cloud APIs failed"
+                                logTimeline("PLAN_ERR", cloudErr, planMs)
+                                val localPlan = if (liveSettings.useLocalLlmFallback) {
+                                    runLocalFallbackPlan(workingNormalized, lastNodeTreeSnapshot, "Cloud failed")
+                                } else null
+
+                                if (localPlan != null) {
+                                    sentJsonForStep = "Cloud failed ($cloudErr) -> Local LiteRT-LM"
+                                    rawJsonForStep = localPlan.rawJson
+                                    keyUsedLabel = "Local Fallback"
+                                    modelUsed = liveSettings.localLlmPresetId
+                                    localPlan
                                 } else {
                                     failureMessage = cloudErr
                                     break
@@ -448,6 +603,20 @@ class CommandCoordinator(
                     }
                 } finally {
                     analysis.recycleBitmapIfUnused()
+                }
+
+                // If planner asked a clarifying question with no actions yet, ask user cleanly and re-plan!
+                if (plan.clarifyingQuestion.isNotBlank() && plan.actions.isEmpty()) {
+                    val clarification = askClarificationVoice(plan.clarifyingQuestion, liveSettings, normResult.detectedLanguage)
+                    if (!clarification.isNullOrBlank()) {
+                        workingCommand = "$workingCommand ($clarification)"
+                        workingNormalized = TanglishNormalizer.normalize(workingCommand).normalizedText
+                        step++
+                        continue
+                    } else {
+                        failureMessage = "Cancelled while waiting for clarification."
+                        break
+                    }
                 }
 
                 engineUsed = plan.sourceEngine
@@ -461,32 +630,70 @@ class CommandCoordinator(
                         lastRawJson = rawPlans.joinToString("\n\n"),
                         lastFilteredNodeTree = lastNodeTreeSnapshot,
                         lastEngineUsed = engineUsed,
+                        lastKeyUsed = keyUsedLabel,
+                        lastModelUsed = modelUsed,
                         usedScreenshotFallback = usedScreenshot,
                         screenAnalysisLayer = lastLayerLabel
                     )
                 }
 
+                // Speak robot progress reply softly if non-empty before multi-step UI operations
+                if (plan.actions.size > 1 && finalReply.isNotBlank() && settings.speakResponses) {
+                    ttsManager.speakAndAwait(finalReply, settings.ttsRate, normResult.detectedLanguage)
+                }
+
+                var anyStepFailed = false
                 if (plan.actions.isNotEmpty()) {
                     stateBus.setPhase(
                         EnginePhase.EXECUTING,
-                        "Executing ${plan.actions.size} action(s)..."
+                        "Executing ${plan.actions.size} step(s)..."
                     )
+                    touchWatchdog(EnginePhase.EXECUTING)
+
                     for (plannedAction in plan.actions) {
                         if (!currentCoroutineContext().isActive) break
+                        awaitIfPaused()
 
-                        val result = executePlannedActionSafely(
+                        val actionStart = System.currentTimeMillis()
+                        // Refresh snapshot before screen-bound UI actions after initial steps
+                        val freshSnap = if (allResults.isNotEmpty() && JarvisAccessibilityService.instance != null &&
+                            plannedAction.action !in setOf(JarvisActionType.WAIT, JarvisActionType.SPEAK)
+                        ) {
+                            SmartScreenAnalyser.analyseScreen(JarvisAccessibilityService.instance).let {
+                                val snapCopy = it.snapshot
+                                it.recycleBitmapIfUnused()
+                                snapCopy
+                            }
+                        } else {
+                            snapshot
+                        }
+
+                        val result = executePlannedActionWithSmartVerification(
                             plannedAction = plannedAction,
-                            snapshot = snapshot,
-                            settings = settings,
-                            rawCommand = command
+                            snapshot = freshSnap,
+                            settings = liveSettings,
+                            rawCommand = workingCommand,
+                            detectedLang = normResult.detectedLanguage,
+                            keyUsedLabel = keyUsedLabel,
+                            modelUsed = modelUsed,
+                            candidatesLogOut = candidatesSummaryList,
+                            userChoiceLogOut = userChoicesList
                         )
+                        val actionMs = System.currentTimeMillis() - actionStart
                         allResults.add(result)
+                        logTimeline(
+                            "ACT",
+                            "${plannedAction.action.wireName}(${plannedAction.target}) -> ${if (result.success) "OK" else "FAIL"}: ${result.detail}",
+                            actionMs
+                        )
                         stepEntries.add(
                             TaskStepEntry(
                                 stepNumber = step + 1,
                                 engine = engineUsed,
                                 summary = "${plannedAction.action.wireName}: ${result.detail}",
-                                succeeded = result.success
+                                succeeded = result.success,
+                                layer = lastLayerLabel,
+                                durationMs = actionMs
                             )
                         )
                         stateBus.update {
@@ -497,22 +704,25 @@ class CommandCoordinator(
                         }
 
                         if (!result.success) {
-                            // If user explicitly declined confirmation or app is blocked, stop the loop cleanly
-                            if (result.detail.contains("Cancelled by user", true) ||
+                            anyStepFailed = true
+                            if (result.detail.contains("Cancelled", true) ||
                                 result.detail.contains("App Access Manager", true)
                             ) {
                                 failureMessage = result.detail
-                                break
                             }
+                            break
                         }
-                        delay(280L)
+                        delay(260L)
                     }
                 }
 
-                if (failureMessage != null || plan.done || plan.actions.isEmpty()) {
+                // Single-shot completion rule:
+                // Only re-call planner if a step failed OR plan explicitly set done=false!
+                if (failureMessage != null || (!anyStepFailed && (plan.done || plan.actions.isEmpty()))) {
                     break
                 }
-                delay(520L)
+                step++
+                delay(420L)
             }
         } catch (ce: CancellationException) {
             failureMessage = "Task stopped by user."
@@ -521,11 +731,11 @@ class CommandCoordinator(
             Log.e(TAG, "Execution pipeline error", e)
             failureMessage = e.localizedMessage ?: "Unexpected execution error"
         } finally {
-            stateBus.update { it.copy(isTaskRunning = false) }
+            stateBus.update { it.copy(isTaskRunning = false, pendingDisambiguation = null) }
         }
 
         val durationMs = System.currentTimeMillis() - startTime
-        val failedAction = allResults.firstOrNull { !it.success }
+        val failedAction = allResults.lastOrNull()?.takeIf { !it.success }
         val finalError = failureMessage ?: failedAction?.detail
         val succeeded = finalError == null
 
@@ -538,22 +748,24 @@ class CommandCoordinator(
                     lastError = finalError,
                     lastSpokenReply = finalError,
                     lastEngineUsed = engineUsed,
+                    lastKeyUsed = keyUsedLabel,
+                    lastModelUsed = modelUsed,
                     usedScreenshotFallback = usedScreenshot
                 )
             }
             if (settings.speakResponses) {
-                ttsManager.speakAndAwait(finalError, settings.ttsRate)
+                stateBus.setPhase(EnginePhase.SPEAKING_RESULT, finalError)
+                ttsManager.speakAndAwait(finalError, settings.ttsRate, normResult.detectedLanguage)
             }
         } else {
             val infoDetail = allResults.lastOrNull()?.takeIf {
-                it.action.action.wireName in setOf("device_status", "recall_notes", "read_screen")
+                it.action.action in setOf(JarvisActionType.DEVICE_STATUS, JarvisActionType.RECALL_NOTES, JarvisActionType.READ_SCREEN, JarvisActionType.SPEAK)
             }?.detail
-            val spokenDone = if (!infoDetail.isNullOrBlank()) {
-                "$infoDetail. Done boss."
-            } else if (allResults.isEmpty() && finalReply.isNotBlank()) {
-                "$finalReply. Done boss."
-            } else {
-                "Done boss."
+            val spokenDone = when {
+                !infoDetail.isNullOrBlank() -> "$infoDetail. Done boss."
+                allResults.isEmpty() && finalReply.isNotBlank() -> "$finalReply. Done boss."
+                finalReply.isNotBlank() && finalReply.length <= 45 -> if (finalReply.contains("done", true)) finalReply else "Done boss."
+                else -> "Done boss."
             }
 
             stateBus.update {
@@ -562,6 +774,8 @@ class CommandCoordinator(
                     lastSpokenReply = spokenDone,
                     lastError = null,
                     lastEngineUsed = engineUsed,
+                    lastKeyUsed = keyUsedLabel,
+                    lastModelUsed = modelUsed,
                     lastExecutions = allResults.toList(),
                     taskSteps = stepEntries.toList(),
                     usedScreenshotFallback = usedScreenshot,
@@ -569,22 +783,31 @@ class CommandCoordinator(
                 )
             }
             if (settings.speakResponses) {
-                ttsManager.speakAndAwait(spokenDone, settings.ttsRate)
+                stateBus.setPhase(EnginePhase.SPEAKING_RESULT, spokenDone)
+                ttsManager.speakAndAwait(spokenDone, settings.ttsRate, normResult.detectedLanguage)
             }
-            restoreIdlePhase(settings)
         }
 
         historyRepo.record(
             CommandLogEntity(
                 commandText = command,
+                rawRecognizedText = command,
+                detectedLanguage = normResult.detectedLanguage,
+                normalizedText = normResult.normalizedText,
                 activePackage = activePkg,
                 filteredNodeTree = lastNodeTreeSnapshot,
                 sentPromptJson = sentPrompts.joinToString("\n\n"),
+                planJson = rawPlans.joinToString("\n\n"),
                 actionsJson = rawPlans.joinToString("\n\n"),
                 stepResultsText = stepEntries.joinToString("\n") {
                     "Step ${it.stepNumber} [${it.engine}]: ${if (it.succeeded) "OK" else "FAIL"} - ${it.summary}"
                 },
+                stepTimelineText = timeline.joinToString("\n"),
                 engineUsed = engineUsed,
+                keyUsedLabel = keyUsedLabel,
+                modelUsed = modelUsed,
+                candidatesSummary = candidatesSummaryList.joinToString(" | "),
+                userChoice = userChoicesList.joinToString(" | "),
                 spokenReply = finalError ?: stateBus.state.value.lastSpokenReply,
                 succeeded = succeeded,
                 durationMs = durationMs,
@@ -592,38 +815,134 @@ class CommandCoordinator(
                 errorMessage = finalError
             )
         )
+        return succeeded
     }
 
-    private suspend fun executePlannedActionSafely(
+    private suspend fun runLocalFallbackPlan(
+        command: String,
+        screenPrompt: String,
+        reasonPrefix: String
+    ): JarvisLlmPlan? {
+        val localPath = localLlmEngine.resolveBestInstalledModelPath(prefsRepo.settings.first().localLlmModelPath)
+            ?: return null
+        stateBus.setPhase(EnginePhase.PLANNING, "$reasonPrefix • Using LiteRT-LM...")
+        return localLlmEngine.planCommand(
+            modelPath = localPath,
+            command = command,
+            screenPrompt = screenPrompt,
+            installedAppsHint = appRepo.getTopAppHints(25)
+        ).getOrNull()
+    }
+
+    private suspend fun awaitIfPaused() {
+        val gate = pauseGateDeferred ?: return
+        gate.await()
+    }
+
+    private suspend fun executePlannedActionWithSmartVerification(
         plannedAction: JarvisPlannedAction,
         snapshot: ScreenSnapshot,
         settings: JarvisSettings,
-        rawCommand: String
+        rawCommand: String,
+        detectedLang: String,
+        keyUsedLabel: String,
+        modelUsed: String,
+        candidatesLogOut: MutableList<String>,
+        userChoiceLogOut: MutableList<String>
     ): ActionExecutionResult {
-        var resolvedContact: ContactMatch? = null
+        if (plannedAction.action == JarvisActionType.SPEAK) {
+            val msg = plannedAction.text.ifBlank { plannedAction.target }
+            if (msg.isNotBlank() && settings.speakResponses) {
+                ttsManager.speakAndAwait(msg, settings.ttsRate, detectedLang)
+            }
+            return ActionExecutionResult(plannedAction, true, msg)
+        }
 
-        // Contact alias & ambiguous name voice disambiguation for calls & messages
-        if (plannedAction.action in setOf(
-                JarvisActionType.CALL,
-                JarvisActionType.SEND_SMS,
-                JarvisActionType.SEND_WHATSAPP
-            ) && plannedAction.target.isNotBlank()
+        // 1) App Disambiguation when opening ambiguous apps
+        if (plannedAction.action == JarvisActionType.OPEN_APP) {
+            val appQuery = plannedAction.target.ifBlank { plannedAction.text }.trim()
+            val appCands = appRepo.findCandidatePackages(appQuery, limit = 5)
+            if (appCands.size > 1) {
+                val remembered = choiceMemoryRepo.findRememberedChoice(appQuery, "app")
+                val top = appCands[0]
+                val second = appCands[1]
+                val strongLead = settings.skipAskStrongMatch &&
+                    top.confidence > 0.85f &&
+                    (top.confidence - second.confidence) >= 0.14f
+
+                val picked = when {
+                    remembered != null -> {
+                        appCands.firstOrNull { it.label.equals(remembered.chosenLabel, true) } ?: top
+                    }
+                    strongLead -> top
+                    else -> {
+                        val options = appCands.mapIndexed { idx, a ->
+                            DisambiguationOption(idx + 1, a.label, a.packageName, payload = a.packageName)
+                        }
+                        candidatesLogOut.add("App[$appQuery]: ${options.joinToString { "${it.index}.${it.label}" }}")
+                        val chosenOpt = askNumberedChoice(
+                            kind = DisambiguationKind.APP,
+                            query = appQuery,
+                            options = options,
+                            settings = settings,
+                            lang = detectedLang
+                        ) ?: return ActionExecutionResult(plannedAction, false, "Cancelled app selection.")
+                        userChoiceLogOut.add(chosenOpt.label)
+                        choiceMemoryRepo.rememberChoice(appQuery, "app", chosenOpt.label, chosenOpt.detail)
+                        appCands.first { it.packageName == chosenOpt.payload }
+                    }
+                }
+                val prevPkg = snapshot.packageName
+                val (ok, msg) = appRepo.launchExactPackage(picked.packageName, picked.label)
+                if (ok) {
+                    JarvisAccessibilityService.instance?.awaitWindowChange(picked.packageName, prevPkg, 3000L)
+                }
+                return ActionExecutionResult(plannedAction, ok, msg)
+            }
+        }
+
+        // 2) Contact resolution + voice disambiguation for calls & SMS
+        var resolvedContact: ContactMatch? = null
+        if (plannedAction.action in setOf(JarvisActionType.CALL, JarvisActionType.SEND_SMS) &&
+            plannedAction.target.isNotBlank()
         ) {
             when (val res = contactRepo.resolveContact(plannedAction.target)) {
-                is ContactResolution.Exact -> {
-                    resolvedContact = res.match
-                }
+                is ContactResolution.Exact -> resolvedContact = res.match
                 is ContactResolution.Ambiguous -> {
-                    val chosen = askVoiceDisambiguation(
-                        query = plannedAction.target,
-                        candidates = res.candidates,
-                        settings = settings
-                    ) ?: return ActionExecutionResult(
-                        plannedAction,
-                        false,
-                        "Multiple contacts matched \"${plannedAction.target}\", and none was selected."
-                    )
-                    resolvedContact = chosen
+                    val cands = res.candidates
+                    val remembered = choiceMemoryRepo.findRememberedChoice(plannedAction.target, "contact")
+                    val top = cands[0]
+                    val second = cands.getOrNull(1)
+                    val strongLead = settings.skipAskStrongMatch &&
+                        top.confidence > 0.85f &&
+                        (second == null || (top.confidence - second.confidence) >= 0.14f)
+
+                    resolvedContact = when {
+                        remembered != null -> cands.firstOrNull { it.displayName.equals(remembered.chosenLabel, true) }
+                        strongLead -> top
+                        else -> null
+                    }
+
+                    if (resolvedContact == null) {
+                        val options = cands.take(5).mapIndexed { idx, c ->
+                            DisambiguationOption(idx + 1, c.displayName, c.phoneNumber, payload = c.phoneNumber)
+                        }
+                        candidatesLogOut.add("Contact[${plannedAction.target}]: ${options.joinToString { "${it.index}.${it.label}" }}")
+                        val chosenOpt = askNumberedChoice(
+                            kind = DisambiguationKind.CONTACT,
+                            query = plannedAction.target,
+                            options = options,
+                            settings = settings,
+                            lang = detectedLang
+                        ) ?: return ActionExecutionResult(
+                            plannedAction,
+                            false,
+                            "Cancelled selecting contact for \"${plannedAction.target}\"."
+                        )
+                        userChoiceLogOut.add(chosenOpt.label)
+                        choiceMemoryRepo.rememberChoice(plannedAction.target, "contact", chosenOpt.label, chosenOpt.detail)
+                        resolvedContact = cands.firstOrNull { it.phoneNumber == chosenOpt.payload }
+                    }
                 }
                 ContactResolution.NotFound -> {
                     return ActionExecutionResult(
@@ -635,26 +954,84 @@ class CommandCoordinator(
             }
         }
 
-        // Safety confirmation check ("Should I send this?") before calls, messages, purchases, deletes
+        // 3) Safety confirmation check ("Should I send this?" / "Anuppattuma boss?")
         val isContactTrusted = resolvedContact?.isTrusted == true
         val isAppTrusted = appRepo.isPackageTrusted(snapshot.packageName)
         val trustedBypass = settings.skipConfirmForTrusted && (isContactTrusted || isAppTrusted)
 
         if (settings.confirmSensitiveActions && !trustedBypass) {
-            val confirmPrompt = buildConfirmationPrompt(plannedAction, resolvedContact, snapshot, rawCommand)
+            val confirmPrompt = buildConfirmationPrompt(plannedAction, resolvedContact, snapshot, rawCommand, detectedLang)
             if (confirmPrompt != null) {
-                val approved = askVoiceConfirmation(confirmPrompt, settings)
+                val approved = askVoiceConfirmation(confirmPrompt, settings, detectedLang)
                 if (!approved) {
-                    return ActionExecutionResult(
-                        plannedAction,
-                        false,
-                        "Cancelled by user during confirmation."
-                    )
+                    return ActionExecutionResult(plannedAction, false, "Cancelled by user during confirmation.")
                 }
             }
         }
 
+        // 4) Smart Screen Analyser fuzzy tap + low-confidence LLM tie-break + post-click hash verification
         val accessibility = JarvisAccessibilityService.instance
+        if (accessibility != null && plannedAction.action in setOf(JarvisActionType.TAP_TEXT, JarvisActionType.CLICK)) {
+            val targetStr = plannedAction.target.ifBlank { plannedAction.text }
+            val match = SmartScreenAnalyser.findTarget(targetStr, snapshot)
+            if (match != null) {
+                stateBus.updateLiveAnalysis(
+                    SmartScreenAnalyser.buildLiveTelemetry(
+                        analysis = com.example.ai.ScreenAnalysisResult(snapshot, if (snapshot.ocrFallbackUsed) 2 else 1, "Screen Match"),
+                        queryTarget = targetStr,
+                        match = match,
+                        keyUsedLabel = keyUsedLabel,
+                        modelUsed = modelUsed
+                    )
+                )
+
+                var chosenCandidates = match.candidates
+                // If confidence < 0.6 and 2+ candidates exist, ask LLM to choose best among top 3!
+                if (match.confidence < 0.60f && match.candidates.size >= 2) {
+                    val routing = apiKeyVault.getFreeFirstRoutingOrder(
+                        settings.allowPaidApis, settings.dailyCallCap, settings.dailyPaidCallCap
+                    )
+                    val llmPickIdx = llmPlanner.chooseBestCandidateAmongTop3(targetStr, match.candidates, routing.eligibleKeys)
+                    if (llmPickIdx != null && llmPickIdx in match.candidates.indices) {
+                        val pickedFirst = match.candidates[llmPickIdx]
+                        chosenCandidates = listOf(pickedFirst) + match.candidates.filterNot { it == pickedFirst }
+                    }
+                } else if (match.candidates.size >= 2 &&
+                    !(settings.skipAskStrongMatch && match.confidence > 0.85f && (match.candidates[0].confidence - match.candidates[1].confidence) >= 0.14f)
+                ) {
+                    val options = match.candidates.take(5).mapIndexed { idx, c ->
+                        DisambiguationOption(idx + 1, c.label, "${c.source} (${c.x},${c.y})", c.x, c.y)
+                    }
+                    candidatesLogOut.add("UI[$targetStr]: ${options.joinToString { "${it.index}.${it.label}" }}")
+                    val chosen = askNumberedChoice(
+                        kind = DisambiguationKind.SCREEN_ELEMENT,
+                        query = targetStr,
+                        options = options,
+                        settings = settings,
+                        lang = detectedLang
+                    ) ?: return ActionExecutionResult(plannedAction, false, "Cancelled element selection.")
+                    userChoiceLogOut.add(chosen.label)
+                    chosenCandidates = listOf(match.candidates[chosen.index - 1])
+                }
+
+                // Post-click screen hash verification: try candidate 1, verify screen changed; else try next!
+                val hashBefore = snapshot.treeHash
+                for (cand in chosenCandidates.take(3)) {
+                    val tapped = accessibility.tapAtCoordinates(cand.x, cand.y)
+                    if (!tapped) continue
+                    delay(420L)
+                    val afterSnap = accessibility.captureCompactScreen()
+                    if (afterSnap.treeHash != hashBefore || afterSnap.packageName != snapshot.packageName) {
+                        return ActionExecutionResult(
+                            plannedAction,
+                            true,
+                            "Tapped \"${cand.label}\" (${(cand.confidence * 100).toInt()}%) -> screen updated"
+                        )
+                    }
+                }
+            }
+        }
+
         return when {
             deviceExecutor.canHandleDirectly(plannedAction.action) ->
                 deviceExecutor.execute(plannedAction, resolvedContact)
@@ -670,52 +1047,159 @@ class CommandCoordinator(
         }
     }
 
-    private suspend fun askVoiceDisambiguation(
+    private suspend fun askNumberedChoice(
+        kind: DisambiguationKind,
         query: String,
-        candidates: List<ContactMatch>,
-        settings: JarvisSettings
-    ): ContactMatch? {
-        val options = candidates.take(3).mapIndexed { idx, c -> "${idx + 1}. ${c.displayName}" }.joinToString(", ")
-        val prompt = "I found multiple contacts for $query: $options. Which one?"
-        stateBus.setPhase(EnginePhase.CONFIRMING, prompt)
-        ttsManager.speakAndAwait(prompt, settings.ttsRate)
+        options: List<DisambiguationOption>,
+        settings: JarvisSettings,
+        lang: String
+    ): DisambiguationOption? {
+        var pageOffset = 0
+        while (pageOffset < options.size) {
+            val slice = options.drop(pageOffset).take(3)
+            val labelsSpeech = slice.mapIndexed { i, opt ->
+                val ord = when (i) {
+                    0 -> "First"
+                    1 -> "Second"
+                    else -> "Third"
+                }
+                val suffix = if (opt.detail.isNotBlank() && kind == DisambiguationKind.CONTACT) " (${opt.detail.takeLast(4)})" else ""
+                "$ord: ${opt.label}$suffix"
+            }.joinToString(". ")
 
-        val reply = speechListener.listenOnce(
-            preferOffline = settings.preferOfflineSpeech,
-            timeoutMs = 8000L,
-            onRmsLevel = { stateBus.setAudioLevel(it) }
-        ).getOrNull()?.lowercase()?.trim().orEmpty()
+            val spokenPrompt = if (lang == "ta" || lang == "tanglish") {
+                "Boss, $query-ku ${options.size} match irukku. $labelsSpeech. Edhu venum?"
+            } else {
+                "Boss, I found ${options.size} matches for $query. $labelsSpeech. Which one?"
+            }
 
-        if (reply.isEmpty() || isStopVoiceCommand(reply)) return null
-        if (reply.contains("first") || reply == "1" || reply.contains("one")) return candidates.getOrNull(0)
-        if (reply.contains("second") || reply == "2" || reply.contains("two")) return candidates.getOrNull(1)
-        if (reply.contains("third") || reply == "3" || reply.contains("three")) return candidates.getOrNull(2)
+            stateBus.update {
+                it.copy(
+                    phase = EnginePhase.ASKING_CHOICE,
+                    statusDetail = spokenPrompt,
+                    pendingDisambiguation = PendingDisambiguationState(
+                        kind = kind,
+                        queryText = query,
+                        prompt = spokenPrompt,
+                        options = slice
+                    )
+                )
+            }
+            touchWatchdog(EnginePhase.ASKING_CHOICE)
 
-        return candidates.firstOrNull { c ->
-            c.displayName.lowercase().contains(reply) || reply.contains(c.displayName.lowercase())
+            if (settings.speakResponses) {
+                ttsManager.speakAndAwait(spokenPrompt, settings.ttsRate, lang)
+            }
+
+            val uiDeferred = CompletableDeferred<Int?>()
+            pendingUiChoiceDeferred = uiDeferred
+
+            stateBus.setPhase(EnginePhase.LISTENING_CHOICE, "Say First / 1..${slice.size} / Cancel...")
+            touchWatchdog(EnginePhase.LISTENING_CHOICE)
+
+            // Wait for either voice reply or direct UI tap
+            val voiceJob = coordinatorScope.launch {
+                val res = speechListener.listenOnce(
+                    preferOffline = settings.preferOfflineSpeech,
+                    languageMode = settings.voiceLanguageMode,
+                    timeoutMs = 8_000L,
+                    onRmsLevel = { stateBus.setAudioLevel(it) }
+                ).getOrNull()?.trim().orEmpty()
+
+                if (!uiDeferred.isCompleted) {
+                    if (res.isEmpty()) {
+                        uiDeferred.complete(-99)
+                    } else {
+                        when (val parsed = TanglishNormalizer.parseChoiceUtterance(res, slice.map { it.label })) {
+                            is ChoiceReply.Cancel -> uiDeferred.complete(null)
+                            is ChoiceReply.PickIndex -> uiDeferred.complete(parsed.zeroBasedIndex)
+                            is ChoiceReply.PickLast -> uiDeferred.complete(slice.lastIndex)
+                            is ChoiceReply.NextPage -> uiDeferred.complete(-2)
+                            is ChoiceReply.PrevPage -> uiDeferred.complete(-3)
+                            is ChoiceReply.Repeat -> uiDeferred.complete(-4)
+                            is ChoiceReply.TextMatch -> {
+                                val foundIdx = slice.indexOfFirst {
+                                    it.label.contains(parsed.query, true) || parsed.query.contains(it.label, true)
+                                }
+                                uiDeferred.complete(if (foundIdx >= 0) foundIdx else 0)
+                            }
+                        }
+                    }
+                }
+            }
+
+            val resultCode = uiDeferred.await()
+            voiceJob.cancel()
+            pendingUiChoiceDeferred = null
+            stateBus.update { it.copy(pendingDisambiguation = null) }
+
+            when (resultCode) {
+                null -> return null
+                -2 -> {
+                    if (pageOffset + 3 < options.size) pageOffset += 3
+                }
+                -3 -> {
+                    pageOffset = (pageOffset - 3).coerceAtLeast(0)
+                }
+                -4 -> { /* repeat current page */ }
+                -99 -> return null
+                else -> {
+                    return slice.getOrNull(resultCode)
+                }
+            }
         }
+        return null
+    }
+
+    private suspend fun askClarificationVoice(
+        question: String,
+        settings: JarvisSettings,
+        lang: String
+    ): String? {
+        stateBus.setPhase(EnginePhase.ASKING_CHOICE, question)
+        touchWatchdog(EnginePhase.ASKING_CHOICE)
+        if (settings.speakResponses) {
+            ttsManager.speakAndAwait(question, settings.ttsRate, lang)
+        }
+        stateBus.setPhase(EnginePhase.LISTENING_CHOICE, "Listening for clarification...")
+        touchWatchdog(EnginePhase.LISTENING_CHOICE)
+        val heard = speechListener.listenOnce(
+            preferOffline = settings.preferOfflineSpeech,
+            languageMode = settings.voiceLanguageMode,
+            timeoutMs = 8_000L,
+            onRmsLevel = { stateBus.setAudioLevel(it) }
+        ).getOrNull()?.trim()
+        if (heard.isNullOrBlank()) return null
+        if (TanglishNormalizer.parseBargeInCommand(heard) in setOf(BargeInCommand.STOP, BargeInCommand.CANCEL)) {
+            return null
+        }
+        return heard
     }
 
     private fun buildConfirmationPrompt(
         action: JarvisPlannedAction,
         contact: ContactMatch?,
         snapshot: ScreenSnapshot,
-        rawCommand: String
+        rawCommand: String,
+        lang: String
     ): String? {
         val who = contact?.displayName ?: action.target.ifBlank { "them" }
+        val isTa = (lang == "ta" || lang == "tanglish")
         return when (action.action) {
-            JarvisActionType.SEND_SMS, JarvisActionType.SEND_WHATSAPP ->
-                "Should I send this message to $who?"
+            JarvisActionType.SEND_SMS ->
+                if (isTa) "$who-ku indha message anuppattuma boss?" else "Should I send this message to $who?"
             JarvisActionType.CALL ->
-                "Should I call $who?"
-            JarvisActionType.CLICK, JarvisActionType.LONG_CLICK -> {
+                if (isTa) "$who-ku call pannattuma boss?" else "Should I call $who?"
+            JarvisActionType.CONFIRM ->
+                if (isTa) "Idha send pannattuma boss?" else "Should I send this?"
+            JarvisActionType.CLICK, JarvisActionType.TAP_TEXT, JarvisActionType.LONG_CLICK -> {
                 val label = snapshot.elements.firstOrNull {
                     "#${it.id}" == action.target.trim() || it.label.equals(action.target.trim(), true)
                 }?.label ?: action.target
                 val combined = "$label $rawCommand".lowercase()
-                val sensitiveRegex = Regex("\\b(buy|purchase|pay|checkout|place order|confirm order|delete|remove|uninstall|erase)\\b")
+                val sensitiveRegex = Regex("\\b(send|post|buy|purchase|pay|checkout|place order|confirm order|delete|remove|uninstall|erase)\\b")
                 if (sensitiveRegex.containsMatchIn(combined)) {
-                    "Should I proceed with \"$label\"?"
+                    if (isTa) "\"$label\" anuppattuma / proceed pannattuma boss?" else "Should I proceed with \"$label\"?"
                 } else {
                     null
                 }
@@ -724,24 +1208,33 @@ class CommandCoordinator(
         }
     }
 
-    private suspend fun askVoiceConfirmation(prompt: String, settings: JarvisSettings): Boolean {
-        stateBus.setPhase(EnginePhase.CONFIRMING, prompt)
-        ttsManager.speakAndAwait(prompt, settings.ttsRate)
+    private suspend fun askVoiceConfirmation(prompt: String, settings: JarvisSettings, lang: String): Boolean {
+        stateBus.setPhase(EnginePhase.ASKING_CHOICE, prompt)
+        touchWatchdog(EnginePhase.ASKING_CHOICE)
+        if (settings.speakResponses) {
+            ttsManager.speakAndAwait(prompt, settings.ttsRate, lang)
+        }
+        stateBus.setPhase(EnginePhase.LISTENING_CHOICE, "Say Yes/Aama or No/Vendam...")
+        touchWatchdog(EnginePhase.LISTENING_CHOICE)
         val reply = speechListener.listenOnce(
             preferOffline = settings.preferOfflineSpeech,
-            timeoutMs = 7000L,
+            languageMode = settings.voiceLanguageMode,
+            timeoutMs = 7_000L,
             onRmsLevel = { stateBus.setAudioLevel(it) }
-        ).getOrNull()?.lowercase()?.trim().orEmpty()
+        ).getOrNull()?.trim().orEmpty()
 
-        return Regex("\\b(yes|yeah|yep|sure|ok|okay|send|call|confirm|do it|go ahead|proceed)\\b")
-            .containsMatchIn(reply)
+        return TanglishNormalizer.parseConfirmation(reply) == true
     }
 
     private fun restoreIdlePhase(settings: JarvisSettings) {
         val running = stateBus.state.value.serviceRunning
-        stateBus.setPhase(
-            if (running) EnginePhase.WAKE_LISTENING else EnginePhase.STANDBY,
-            if (running) "${settings.listeningMode.title} Mode • Listening for \"Hey Jarvis\"" else "Wake engine paused"
-        )
+        stateBus.update {
+            it.copy(
+                phase = if (running) EnginePhase.IDLE_WAKEWORD else EnginePhase.STANDBY,
+                statusDetail = if (running) "${settings.listeningMode.title} Mode • Listening for \"Hey Jarvis\"" else "Wake engine paused",
+                pendingDisambiguation = null,
+                micAudioLevel = 0f
+            )
+        }
     }
 }

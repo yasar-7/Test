@@ -4,12 +4,19 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import com.example.ai.TanglishNormalizer
 import com.example.data.local.AppPackageDao
 import com.example.data.local.AppPackageEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
+
+data class AppMatchCandidate(
+    val packageName: String,
+    val label: String,
+    val confidence: Float
+)
 
 class AppPackageRepository(
     private val context: Context,
@@ -89,10 +96,6 @@ class AppPackageRepository(
         }
     }
 
-    /**
-     * Synchronous check used inside JarvisAccessibilityService before reading ANY node tree or screenshot.
-     * Unindexed finance/banking/UPI packages are also blocked immediately as a safeguard.
-     */
     fun isPackageAllowed(packageName: String): Boolean {
         if (packageName.isBlank() || packageName == "unknown" || packageName == context.packageName) {
             return true
@@ -116,57 +119,63 @@ class AppPackageRepository(
         dao.setTrusted(packageName, trusted)
     }
 
-    suspend fun findBestPackage(query: String): Pair<String, String>? {
+    suspend fun findCandidatePackages(query: String, limit: Int = 5): List<AppMatchCandidate> {
         if (labelToPackage.isEmpty()) {
             ensureIndexed()
         }
-        val trimmed = query.trim()
-        if (trimmed.isEmpty()) return null
+        val trimmed = TanglishNormalizer.normalize(query).normalizedText
+            .removePrefix("open ")
+            .trim()
+        if (trimmed.isEmpty()) return emptyList()
 
         if (packageToLabel.containsKey(trimmed)) {
-            return trimmed to (packageToLabel[trimmed] ?: trimmed)
+            return listOf(AppMatchCandidate(trimmed, packageToLabel[trimmed] ?: trimmed, 1.0f))
         }
 
-        val normQuery = normalize(trimmed)
-        if (normQuery.isEmpty()) return null
+        val mappedAlias = APP_ALIAS_MAP[trimmed.lowercase()] ?: trimmed
+        val normQuery = normalize(mappedAlias)
+        if (normQuery.isEmpty()) return emptyList()
+        val phoneticQuery = TanglishNormalizer.phoneticKey(normQuery)
 
-        labelToPackage[normQuery]?.let { pkg ->
-            return pkg to (packageToLabel[pkg] ?: trimmed)
-        }
-
-        val candidates = labelToPackage.entries
-        val startsWith = candidates.firstOrNull { it.key.startsWith(normQuery) }
-            ?: candidates.firstOrNull { normQuery.startsWith(it.key) }
-        if (startsWith != null) {
-            return startsWith.value to (packageToLabel[startsWith.value] ?: trimmed)
-        }
-
-        val contains = candidates.firstOrNull { it.key.contains(normQuery) || normQuery.contains(it.key) }
-        if (contains != null) {
-            return contains.value to (packageToLabel[contains.value] ?: trimmed)
-        }
-
-        var bestEntry: Map.Entry<String, String>? = null
-        var bestScore = Int.MAX_VALUE
-        for (entry in candidates) {
-            val dist = levenshtein(normQuery, entry.key)
-            if (dist < bestScore && dist <= 2) {
-                bestScore = dist
-                bestEntry = entry
+        val scored = mutableListOf<AppMatchCandidate>()
+        for ((normLabel, pkg) in labelToPackage) {
+            val label = packageToLabel[pkg] ?: pkg
+            val conf = when {
+                normLabel == normQuery -> 1.0f
+                normLabel.startsWith(normQuery) || normQuery.startsWith(normLabel) -> 0.90f
+                normLabel.contains(normQuery) || normQuery.contains(normLabel) -> 0.80f
+                TanglishNormalizer.phoneticKey(normLabel) == phoneticQuery && phoneticQuery.length >= 3 -> 0.86f
+                else -> {
+                    val dist = TanglishNormalizer.levenshtein(normQuery, normLabel)
+                    when {
+                        dist <= 1 && normQuery.length >= 4 -> 0.78f
+                        dist == 2 && normQuery.length >= 6 -> 0.62f
+                        else -> 0f
+                    }
+                }
+            }
+            if (conf >= 0.60f) {
+                scored.add(AppMatchCandidate(pkg, label, conf))
             }
         }
-        return bestEntry?.let { it.value to (packageToLabel[it.value] ?: trimmed) }
+        return scored.sortedByDescending { it.confidence }.distinctBy { it.packageName }.take(limit)
+    }
+
+    suspend fun findBestPackage(query: String): Pair<String, String>? {
+        val top = findCandidatePackages(query, limit = 1).firstOrNull() ?: return null
+        return top.packageName to top.label
     }
 
     suspend fun launchApp(query: String): Pair<Boolean, String> {
         val match = findBestPackage(query)
             ?: return false to "Could not find installed app matching \"$query\""
-        val (pkg, label) = match
+        return launchExactPackage(match.first, match.second)
+    }
 
+    suspend fun launchExactPackage(pkg: String, label: String): Pair<Boolean, String> {
         if (!isPackageAllowed(pkg)) {
             return false to "$label is blocked in Apps Access Manager (protected banking/payment app)."
         }
-
         val launchIntent = context.packageManager.getLaunchIntentForPackage(pkg)
             ?: return false to "$label ($pkg) has no launchable activity"
 
@@ -193,24 +202,37 @@ class AppPackageRepository(
         return text.lowercase().replace(Regex("[^a-z0-9]"), "")
     }
 
-    private fun levenshtein(a: String, b: String): Int {
-        if (a == b) return 0
-        if (a.isEmpty()) return b.length
-        if (b.isEmpty()) return a.length
-        val prev = IntArray(b.length + 1) { it }
-        val curr = IntArray(b.length + 1)
-        for (i in a.indices) {
-            curr[0] = i + 1
-            for (j in b.indices) {
-                val cost = if (a[i] == b[j]) 0 else 1
-                curr[j + 1] = minOf(curr[j] + 1, prev[j + 1] + 1, prev[j] + cost)
-            }
-            curr.copyInto(prev)
-        }
-        return prev[b.length]
-    }
-
     companion object {
+        private val APP_ALIAS_MAP = mapOf(
+            "yt" to "youtube",
+            "you tube" to "youtube",
+            "insta" to "instagram",
+            "ig" to "instagram",
+            "wa" to "whatsapp",
+            "whats app" to "whatsapp",
+            "fb" to "facebook",
+            "tg" to "telegram",
+            "mail" to "gmail",
+            "email" to "gmail",
+            "browser" to "chrome",
+            "google chrome" to "chrome",
+            "play store" to "google play store",
+            "playstore" to "google play store",
+            "maps" to "maps",
+            "google maps" to "maps",
+            "gallery" to "photos",
+            "google photos" to "photos",
+            "dialer" to "phone",
+            "messages" to "messages",
+            "sms" to "messages",
+            "clock" to "clock",
+            "alarm" to "clock",
+            "calc" to "calculator",
+            "cal" to "calendar",
+            "music" to "spotify",
+            "yt music" to "youtube music"
+        )
+
         private val SENSITIVE_KEYWORDS = listOf(
             "bank", "banking", "upi", "gpay", "paisa", "phonepe", "paytm", "bhim",
             "cred", "paypal", "venmo", "stripe", "razorpay", "yono", "hdfc", "icici",

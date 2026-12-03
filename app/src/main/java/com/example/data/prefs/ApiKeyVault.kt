@@ -17,6 +17,14 @@ import java.util.UUID
 
 private const val TAG = "ApiKeyVault"
 
+enum class KeyHealthStatus(val label: String) {
+    HEALTHY("healthy"),
+    COOLING_DOWN("cooling down"),
+    INVALID("invalid"),
+    NEEDS_BILLING("needs billing"),
+    DISABLED("disabled")
+}
+
 data class ModelCapabilities(
     val supportsVision: Boolean = false,
     val supportsJsonMode: Boolean = false,
@@ -37,15 +45,54 @@ data class ApiKeyEntry(
     val modelCapabilities: Map<String, ModelCapabilities> = emptyMap(),
     val enabled: Boolean = true,
     val needsBilling: Boolean = false,
+    val invalidKey: Boolean = false,
     val cooldownUntilMs: Long = 0L,
     val todayUsageDate: String = "",
     val todayUsageCount: Int = 0,
+    val lastSuccessAtMs: Long = 0L,
+    val avgLatencyMs: Long = 0L,
+    val successCount: Int = 0,
+    val failureCount: Int = 0,
+    val lastValidatedAtMs: Long = 0L,
     val lastError: String? = null,
     val updatedAt: Long = System.currentTimeMillis()
 ) {
     fun maskedKey(): String = maskSecretKey(apiKey)
 
     fun isCoolingDown(nowMs: Long = System.currentTimeMillis()): Boolean = cooldownUntilMs > nowMs
+
+    fun healthStatus(nowMs: Long = System.currentTimeMillis()): KeyHealthStatus = when {
+        !enabled -> KeyHealthStatus.DISABLED
+        invalidKey -> KeyHealthStatus.INVALID
+        needsBilling -> KeyHealthStatus.NEEDS_BILLING
+        isCoolingDown(nowMs) -> KeyHealthStatus.COOLING_DOWN
+        else -> KeyHealthStatus.HEALTHY
+    }
+
+    /**
+     * Combines success rate and latency into a 0..100 health score used for secondary ordering
+     * within the same tier + priority bucket.
+     */
+    fun healthScore(nowMs: Long = System.currentTimeMillis()): Int {
+        if (!enabled || invalidKey || needsBilling) return 0
+        if (isCoolingDown(nowMs)) return 10
+        val total = successCount + failureCount
+        val reliability = if (total == 0) 85f else (successCount.toFloat() / total.toFloat()) * 100f
+        val latencyPenalty = when {
+            avgLatencyMs <= 0L -> 0
+            avgLatencyMs < 1500L -> 0
+            avgLatencyMs < 3500L -> 5
+            avgLatencyMs < 7000L -> 12
+            else -> 20
+        }
+        return (reliability - latencyPenalty).toInt().coerceIn(1, 100)
+    }
+
+    fun isModelCacheFresh(nowMs: Long = System.currentTimeMillis()): Boolean {
+        return availableModels.isNotEmpty() &&
+            lastValidatedAtMs > 0L &&
+            (nowMs - lastValidatedAtMs) < MODEL_CACHE_TTL_MS
+    }
 
     fun usageForToday(today: String = currentDayStamp()): Int {
         return if (todayUsageDate == today) todayUsageCount else 0
@@ -58,6 +105,8 @@ data class ApiKeyEntry(
     }
 
     companion object {
+        const val MODEL_CACHE_TTL_MS = 24L * 60L * 60L * 1000L
+
         fun maskSecretKey(secret: String): String {
             val k = secret.trim()
             return if (k.length <= 8) "••••••••" else "${k.take(5)}••••••${k.takeLast(4)}"
@@ -71,9 +120,9 @@ data class ApiKeyEntry(
 /**
  * Multi-key AES-256 EncryptedSharedPreferences vault supporting:
  * - Strict key-prefix provider detection (never defaults unknown prefixes to OpenAI)
- * - Per-key tier (FREE / PAID / UNKNOWN), priority, auth style, base URL, cooldown, and billing status
- * - Cached per-model Vision & JSON capability flags
- * - Daily call counters for Cost Guard enforcement
+ * - Per-key tier (FREE / PAID / UNKNOWN), priority, health scoring (success rate + latency),
+ *   24h model cache timestamps, invalid/needsBilling/cooldown states
+ * - Transient runtime state cleanup on startup/second-open while preserving long-term facts
  */
 class ApiKeyVault(context: Context) {
 
@@ -104,8 +153,18 @@ class ApiKeyVault(context: Context) {
     private val _activeKeyId = MutableStateFlow<String?>(null)
     val activeKeyId: StateFlow<String?> = _activeKeyId.asStateFlow()
 
+    @Volatile
+    private var loadedFromDisk = false
+
     init {
+        ensureLoaded()
+    }
+
+    @Synchronized
+    fun ensureLoaded() {
+        if (loadedFromDisk) return
         reloadFromDisk()
+        loadedFromDisk = true
     }
 
     @Synchronized
@@ -118,6 +177,42 @@ class ApiKeyVault(context: Context) {
             ?: parsed.firstOrNull { it.enabled }?.id
     }
 
+    /**
+     * Clears stale runtime state on startup or simulated second-open:
+     * - Expired cooldowns (and stale cooldown flags)
+     * - Transient network/runtime error messages
+     * Preserves long-term facts: needsBilling, invalidKey (unless re-tested), capabilities, tier, priority, latency stats.
+     */
+    @Synchronized
+    fun clearTransientRuntimeState(clearAllCooldowns: Boolean = false) {
+        ensureLoaded()
+        val now = System.currentTimeMillis()
+        var changed = false
+        val updated = _keys.value.map { entry ->
+            val cooldownExpired = entry.cooldownUntilMs > 0L && (clearAllCooldowns || entry.cooldownUntilMs <= now)
+            val transientErr = entry.lastError != null && !entry.needsBilling && !entry.invalidKey
+            if (cooldownExpired || transientErr) {
+                changed = true
+                entry.copy(
+                    cooldownUntilMs = if (cooldownExpired) 0L else entry.cooldownUntilMs,
+                    lastError = if (transientErr) null else entry.lastError
+                )
+            } else {
+                entry
+            }
+        }
+        if (changed) {
+            persist(updated, _activeKeyId.value)
+        }
+    }
+
+    @Synchronized
+    fun invalidateAllValidationCaches() {
+        ensureLoaded()
+        val updated = _keys.value.map { it.copy(lastValidatedAtMs = 0L) }
+        persist(updated, _activeKeyId.value)
+    }
+
     @Synchronized
     fun migrateLegacyKeyIfNeeded(
         legacyKey: String,
@@ -125,6 +220,7 @@ class ApiKeyVault(context: Context) {
         legacyModel: String,
         legacyBaseUrl: String
     ) {
+        ensureLoaded()
         val cleaned = legacyKey.trim()
         if (cleaned.isEmpty()) return
         if (_keys.value.any { it.apiKey == cleaned }) return
@@ -156,6 +252,7 @@ class ApiKeyVault(context: Context) {
 
     @Synchronized
     fun addOrUpdateKey(entry: ApiKeyEntry, makeActive: Boolean = false): ApiKeyEntry {
+        ensureLoaded()
         val existing = _keys.value.firstOrNull { it.id == entry.id }
         val matchedPrefix = matchPrefixPreset(entry.apiKey)
         val finalProvider = when {
@@ -176,6 +273,7 @@ class ApiKeyVault(context: Context) {
             label = entry.label.trim().ifBlank { "${finalProvider.label} Key" },
             priority = finalPriority,
             needsBilling = entry.needsBilling,
+            invalidKey = entry.invalidKey,
             cooldownUntilMs = entry.cooldownUntilMs,
             updatedAt = System.currentTimeMillis()
         )
@@ -193,6 +291,7 @@ class ApiKeyVault(context: Context) {
 
     @Synchronized
     fun deleteKey(id: String) {
+        ensureLoaded()
         val list = _keys.value.filterNot { it.id == id }
         val nextActive = if (_activeKeyId.value == id) {
             list.firstOrNull { it.enabled }?.id ?: list.firstOrNull()?.id
@@ -204,12 +303,14 @@ class ApiKeyVault(context: Context) {
 
     @Synchronized
     fun setActiveKey(id: String) {
+        ensureLoaded()
         if (_keys.value.none { it.id == id }) return
         persist(_keys.value, id)
     }
 
     @Synchronized
     fun toggleKeyEnabled(id: String, enabled: Boolean) {
+        ensureLoaded()
         val list = _keys.value.map {
             if (it.id == id) it.copy(enabled = enabled, updatedAt = System.currentTimeMillis()) else it
         }
@@ -218,6 +319,7 @@ class ApiKeyVault(context: Context) {
 
     @Synchronized
     fun updateKeyTier(id: String, tier: KeyTier) {
+        ensureLoaded()
         val list = _keys.value.map {
             if (it.id == id) it.copy(tier = tier, updatedAt = System.currentTimeMillis()) else it
         }
@@ -226,6 +328,7 @@ class ApiKeyVault(context: Context) {
 
     @Synchronized
     fun updateKeyPriority(id: String, priority: Int) {
+        ensureLoaded()
         val bounded = priority.coerceIn(1, 99)
         val list = _keys.value.map {
             if (it.id == id) it.copy(priority = bounded, updatedAt = System.currentTimeMillis()) else it
@@ -240,6 +343,8 @@ class ApiKeyVault(context: Context) {
         selectedModel: String,
         capabilities: Map<String, ModelCapabilities> = emptyMap()
     ) {
+        ensureLoaded()
+        val now = System.currentTimeMillis()
         val cleanedModels = models.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         val list = _keys.value.map { entry ->
             if (entry.id == id) {
@@ -249,9 +354,31 @@ class ApiKeyVault(context: Context) {
                     selectedModel = sanitizeModel(selectedModel),
                     modelCapabilities = mergedCaps,
                     needsBilling = false,
+                    invalidKey = false,
                     cooldownUntilMs = 0L,
                     lastError = null,
-                    updatedAt = System.currentTimeMillis()
+                    lastValidatedAtMs = now,
+                    updatedAt = now
+                )
+            } else {
+                entry
+            }
+        }
+        persist(list, _activeKeyId.value)
+    }
+
+    @Synchronized
+    fun recordValidationTimestamp(id: String, models: List<String>? = null, selectedModel: String? = null) {
+        ensureLoaded()
+        val now = System.currentTimeMillis()
+        val list = _keys.value.map { entry ->
+            if (entry.id == id) {
+                entry.copy(
+                    availableModels = models ?: entry.availableModels,
+                    selectedModel = selectedModel?.let { sanitizeModel(it) } ?: entry.selectedModel,
+                    invalidKey = false,
+                    lastValidatedAtMs = now,
+                    updatedAt = now
                 )
             } else {
                 entry
@@ -262,6 +389,7 @@ class ApiKeyVault(context: Context) {
 
     @Synchronized
     fun updateModelCapabilities(id: String, modelId: String, caps: ModelCapabilities) {
+        ensureLoaded()
         val list = _keys.value.map { entry ->
             if (entry.id == id) {
                 entry.copy(
@@ -277,6 +405,7 @@ class ApiKeyVault(context: Context) {
 
     @Synchronized
     fun updateSelectedModel(id: String, modelId: String) {
+        ensureLoaded()
         val list = _keys.value.map { entry ->
             if (entry.id == id) {
                 entry.copy(
@@ -292,6 +421,7 @@ class ApiKeyVault(context: Context) {
 
     @Synchronized
     fun incrementUsageToday(id: String) {
+        ensureLoaded()
         val today = ApiKeyEntry.currentDayStamp()
         val list = _keys.value.map { entry ->
             if (entry.id == id) {
@@ -305,12 +435,61 @@ class ApiKeyVault(context: Context) {
     }
 
     @Synchronized
+    fun recordSuccess(id: String, latencyMs: Long) {
+        ensureLoaded()
+        val now = System.currentTimeMillis()
+        val boundedLatency = latencyMs.coerceAtLeast(1L)
+        val list = _keys.value.map { entry ->
+            if (entry.id == id) {
+                val nextAvg = if (entry.avgLatencyMs <= 0L) {
+                    boundedLatency
+                } else {
+                    ((entry.avgLatencyMs * 3L) + boundedLatency) / 4L
+                }
+                entry.copy(
+                    lastSuccessAtMs = now,
+                    avgLatencyMs = nextAvg,
+                    successCount = entry.successCount + 1,
+                    invalidKey = false,
+                    needsBilling = false,
+                    cooldownUntilMs = 0L,
+                    lastError = null,
+                    updatedAt = now
+                )
+            } else {
+                entry
+            }
+        }
+        persist(list, _activeKeyId.value)
+    }
+
+    @Synchronized
+    fun recordFailure(id: String, error: String?) {
+        ensureLoaded()
+        val now = System.currentTimeMillis()
+        val list = _keys.value.map { entry ->
+            if (entry.id == id) {
+                entry.copy(
+                    failureCount = entry.failureCount + 1,
+                    lastError = error,
+                    updatedAt = now
+                )
+            } else {
+                entry
+            }
+        }
+        persist(list, _activeKeyId.value)
+    }
+
+    @Synchronized
     fun markCooldown(id: String, cooldownDurationMs: Long, reason: String) {
+        ensureLoaded()
         val until = System.currentTimeMillis() + cooldownDurationMs.coerceIn(5_000L, 3_600_000L)
         val list = _keys.value.map { entry ->
             if (entry.id == id) {
                 entry.copy(
                     cooldownUntilMs = until,
+                    failureCount = entry.failureCount + 1,
                     lastError = reason,
                     updatedAt = System.currentTimeMillis()
                 )
@@ -323,10 +502,12 @@ class ApiKeyVault(context: Context) {
 
     @Synchronized
     fun markNeedsBilling(id: String, reason: String) {
+        ensureLoaded()
         val list = _keys.value.map { entry ->
             if (entry.id == id) {
                 entry.copy(
                     needsBilling = true,
+                    failureCount = entry.failureCount + 1,
                     lastError = "Needs billing: $reason",
                     updatedAt = System.currentTimeMillis()
                 )
@@ -338,11 +519,31 @@ class ApiKeyVault(context: Context) {
     }
 
     @Synchronized
+    fun markInvalid(id: String, reason: String) {
+        ensureLoaded()
+        val list = _keys.value.map { entry ->
+            if (entry.id == id) {
+                entry.copy(
+                    invalidKey = true,
+                    failureCount = entry.failureCount + 1,
+                    lastError = "Invalid key: $reason",
+                    updatedAt = System.currentTimeMillis()
+                )
+            } else {
+                entry
+            }
+        }
+        persist(list, _activeKeyId.value)
+    }
+
+    @Synchronized
     fun clearStatusFlags(id: String) {
+        ensureLoaded()
         val list = _keys.value.map { entry ->
             if (entry.id == id) {
                 entry.copy(
                     needsBilling = false,
+                    invalidKey = false,
                     cooldownUntilMs = 0L,
                     lastError = null,
                     updatedAt = System.currentTimeMillis()
@@ -356,6 +557,7 @@ class ApiKeyVault(context: Context) {
 
     @Synchronized
     fun recordKeyError(id: String, error: String?) {
+        ensureLoaded()
         val list = _keys.value.map { entry ->
             if (entry.id == id) {
                 entry.copy(lastError = error, updatedAt = System.currentTimeMillis())
@@ -376,17 +578,22 @@ class ApiKeyVault(context: Context) {
         return _keys.value.filter { it.tier == KeyTier.PAID }.sumOf { it.usageForToday(today) }
     }
 
+    fun countHealthyWorkingKeys(nowMs: Long = System.currentTimeMillis()): Int {
+        return _keys.value.count { it.healthStatus(nowMs) == KeyHealthStatus.HEALTHY }
+    }
+
     /**
-     * Free-First Routing Order:
-     * 1. FREE keys sorted by priority (ascending), skipping cooldown, needsBilling, and daily-cap exhausted.
-     * 2. UNKNOWN keys sorted by priority.
-     * 3. PAID keys sorted by priority (included ONLY when allowPaidApis == true and under dailyPaidCallCap).
+     * Free-First Routing Order with health-score tie-breaking:
+     * 1. FREE keys sorted by (priority ASC, healthScore DESC), skipping cooldown/invalid/needsBilling.
+     * 2. UNKNOWN keys sorted by (priority ASC, healthScore DESC).
+     * 3. PAID keys sorted by (priority ASC, healthScore DESC) only when allowPaidApis == true and under cap.
      */
     fun getFreeFirstRoutingOrder(
         allowPaidApis: Boolean,
         dailyCallCap: Int,
         dailyPaidCallCap: Int
     ): RoutingSelection {
+        ensureLoaded()
         val now = System.currentTimeMillis()
         val today = ApiKeyEntry.currentDayStamp()
         val enabledKeys = _keys.value.filter { it.enabled && it.apiKey.isNotBlank() }
@@ -400,17 +607,22 @@ class ApiKeyVault(context: Context) {
             )
         }
 
-        val freeCandidates = enabledKeys.filter { it.tier == KeyTier.FREE && !it.needsBilling }
-        val eligibleFree = freeCandidates.filter { !it.isCoolingDown(now) }.sortedBy { it.priority }
+        val comparator = compareBy<ApiKeyEntry> { it.priority }
+            .thenByDescending { it.healthScore(now) }
+
+        val freeCandidates = enabledKeys.filter {
+            it.tier == KeyTier.FREE && !it.needsBilling && !it.invalidKey
+        }
+        val eligibleFree = freeCandidates.filter { !it.isCoolingDown(now) }.sortedWith(comparator)
         val eligibleUnknown = enabledKeys.filter {
-            it.tier == KeyTier.UNKNOWN && !it.needsBilling && !it.isCoolingDown(now)
-        }.sortedBy { it.priority }
+            it.tier == KeyTier.UNKNOWN && !it.needsBilling && !it.invalidKey && !it.isCoolingDown(now)
+        }.sortedWith(comparator)
 
         val paidToday = getPaidCallsToday()
         val eligiblePaid = if (allowPaidApis && paidToday < dailyPaidCallCap) {
             enabledKeys.filter {
-                it.tier == KeyTier.PAID && !it.needsBilling && !it.isCoolingDown(now)
-            }.sortedBy { it.priority }
+                it.tier == KeyTier.PAID && !it.needsBilling && !it.invalidKey && !it.isCoolingDown(now)
+            }.sortedWith(comparator)
         } else {
             emptyList()
         }
@@ -421,6 +633,8 @@ class ApiKeyVault(context: Context) {
         val reason = when {
             ordered.isNotEmpty() -> null
             allFreeCoolingDown -> "All FREE API keys are on rate-limit cooldown."
+            enabledKeys.any { it.invalidKey } && enabledKeys.all { it.invalidKey || it.needsBilling } ->
+                "Configured keys are invalid or rejected (401/403)."
             enabledKeys.any { it.needsBilling } -> "Available keys need billing / quota top-up."
             enabledKeys.any { it.tier == KeyTier.PAID } && !allowPaidApis ->
                 "Only PAID API keys configured and \"Allow paid APIs\" is OFF."
@@ -471,9 +685,15 @@ class ApiKeyVault(context: Context) {
                     put("modelCapabilities", capsObj)
                     put("enabled", entry.enabled)
                     put("needsBilling", entry.needsBilling)
+                    put("invalidKey", entry.invalidKey)
                     put("cooldownUntilMs", entry.cooldownUntilMs)
                     put("todayUsageDate", entry.todayUsageDate)
                     put("todayUsageCount", entry.todayUsageCount)
+                    put("lastSuccessAtMs", entry.lastSuccessAtMs)
+                    put("avgLatencyMs", entry.avgLatencyMs)
+                    put("successCount", entry.successCount)
+                    put("failureCount", entry.failureCount)
+                    put("lastValidatedAtMs", entry.lastValidatedAtMs)
                     put("lastError", entry.lastError ?: "")
                     put("updatedAt", entry.updatedAt)
                 }
@@ -548,9 +768,15 @@ class ApiKeyVault(context: Context) {
                             modelCapabilities = capsMap,
                             enabled = obj.optBoolean("enabled", true),
                             needsBilling = obj.optBoolean("needsBilling", false),
+                            invalidKey = obj.optBoolean("invalidKey", false),
                             cooldownUntilMs = obj.optLong("cooldownUntilMs", 0L),
                             todayUsageDate = obj.optString("todayUsageDate", ""),
                             todayUsageCount = obj.optInt("todayUsageCount", 0),
+                            lastSuccessAtMs = obj.optLong("lastSuccessAtMs", 0L),
+                            avgLatencyMs = obj.optLong("avgLatencyMs", 0L),
+                            successCount = obj.optInt("successCount", 0),
+                            failureCount = obj.optInt("failureCount", 0),
+                            lastValidatedAtMs = obj.optLong("lastValidatedAtMs", 0L),
                             lastError = obj.optString("lastError").takeIf { it.isNotBlank() },
                             updatedAt = obj.optLong("updatedAt", System.currentTimeMillis())
                         )
@@ -579,10 +805,6 @@ class ApiKeyVault(context: Context) {
         private const val PREF_KEY_LIST = "api_keys_json"
         private const val PREF_ACTIVE_ID = "active_api_key_id"
 
-        /**
-         * Matches known key prefixes uniquely (longest/most specific prefixes checked before `sk-`).
-         * Returns null when unknown (NEVER defaults to OpenAI).
-         */
         fun matchPrefixPreset(apiKey: String): AiProvider? {
             val k = apiKey.trim()
             if (k.isEmpty()) return null
@@ -600,19 +822,12 @@ class ApiKeyVault(context: Context) {
             }
         }
 
-        /**
-         * Guards against accidentally sending a key to another built-in provider whose prefix
-         * does not match (e.g., never send an OpenRouter/Groq/Gemini key to OpenAI).
-         */
         fun detectConflictingPrefixProvider(apiKey: String, targetProvider: AiProvider): AiProvider? {
             if (targetProvider == AiProvider.AUTO || targetProvider == AiProvider.CUSTOM) return null
             val matched = matchPrefixPreset(apiKey) ?: return null
             return if (matched != targetProvider) matched else null
         }
 
-        /**
-         * Masks any occurrence of the raw key inside error messages or logs.
-         */
         fun maskKeyInText(text: String, rawKey: String): String {
             val k = rawKey.trim()
             if (k.length < 6) return text

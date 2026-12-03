@@ -14,8 +14,11 @@ import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -26,10 +29,14 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.random.Random
 
 private const val TAG = "JarvisLlmPlanner"
-private const val CALL_TIMEOUT_SECONDS = 120L
+private const val PLANNING_TIMEOUT_SECONDS = 15L
+private const val STANDARD_TIMEOUT_SECONDS = 60L
+private const val HEAVY_VISION_TIMEOUT_SECONDS = 120L
 
 enum class ProbeStatus { PENDING, PROBING, SUCCESS, FAILED }
 
@@ -83,9 +90,11 @@ data class PlannerCallTrace(
     val sentPromptJson: String,
     val rawReceivedJson: String,
     val keyEntryIdUsed: String? = null,
+    val keyLabelUsed: String? = null,
     val usedModelId: String? = null,
     val updatedModelId: String? = null,
-    val detectedCapabilities: ModelCapabilities? = null
+    val detectedCapabilities: ModelCapabilities? = null,
+    val latencyMs: Long = 0L
 )
 
 class ProviderHttpException(
@@ -94,82 +103,105 @@ class ProviderHttpException(
     val endpointUrl: String = "",
     val retryAfterMs: Long? = null,
     val isRateLimit: Boolean = false,
-    val isBillingError: Boolean = false
+    val isBillingError: Boolean = false,
+    val isInvalidKey: Boolean = (statusCode == 401 || statusCode == 403)
 ) : IllegalStateException(message)
 
-class JarvisLlmPlanner {
+class JarvisLlmPlanner(
+    private val layerManager: LlmLayerManager? = null
+) {
 
-    private val httpClient by lazy {
+    private val fallbackClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(30, TimeUnit.SECONDS)
-            .readTimeout(CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(STANDARD_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
-            .callTimeout(CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .build()
     }
 
-    private val systemPrompt = """
-        You are Jarvis, an accurate personal Android AI assistant with full phone control.
-        Given the user's command and a compact JSON of on-screen elements (from accessibility tree or ML Kit OCR bounds), return ONLY a valid JSON object:
+    private fun clientFor(timeoutSeconds: Long): OkHttpClient {
+        return layerManager?.clientWithTimeout(readTimeoutSeconds = timeoutSeconds)
+            ?: fallbackClient.newBuilder()
+                .readTimeout(timeoutSeconds, TimeUnit.SECONDS)
+                .callTimeout(timeoutSeconds + 12L, TimeUnit.SECONDS)
+                .build()
+    }
+
+    private fun evictConnections() {
+        layerManager?.evictStaleConnections()
+    }
+
+    private val universalSystemPrompt = """
+        You are Jarvis, an accurate, app-independent Android voice assistant speaking English, Tamil, and Tanglish (Tamil + English).
+        You operate ANY app using universal UI steps rather than hardcoded app tricks.
+
+        TANGLISH GLOSSARY:
+        - Verbs: pannu/panu/pannunga = do, thira = open, thedu/theduu = search, anuppu = send, edu = take/open, mooditu = close, nillu = stop, sollu = tell/speak, paaru = check/view, pogu/po = go, thirumbi = go back.
+        - Suffixes: -la = inside/in app, -ku = to/for, -oda = with/of, -ah = question, -ai = object.
+        - Connectors: apram/aprom/appuram/adhukku aprom/udane/mudinjadhum = then / after that (MULTI-STEP PLAN).
+        - Ordinals: mudhal/onnu = 1, rendu = 2, moonu = 3, naalu = 4, anju = 5, kadaisi = last, adutha = next, munnadi = previous.
+        - Confirm/Cancel: aama/seri/ok = confirm, vendam/illa = cancel.
+        - Family aliases: appa = Dad, amma = Mom, anna = elder brother, thambi = younger brother, akka = elder sister, thangachi = younger sister, thatha = grandfather, paati = grandmother.
+
+        Return ONLY valid raw JSON (no markdown fences):
         {
           "actions": [
-            {"action": "<action_name>", "target": "<target>", "text": "<text>"}
+            {
+              "action": "<action>",
+              "target": "<app, element #id or text, or direction>",
+              "text": "<query, typed text, or ms>",
+              "expectedResult": "<brief expected outcome>",
+              "fallback": "<optional fallback step>"
+            }
           ],
-          "reply": "<concise spoken reply under 25 words>",
+          "reply": "<concise spoken reply under 25 words, matching user's English/Tanglish/Tamil tone>",
+          "clarify": "<optional short question ONLY if intent is genuinely ambiguous>",
           "done": true
         }
 
-        Supported actions:
-        - open_app: target = app name (e.g. "YouTube", "Settings", "WhatsApp", "Chrome")
-        - call: target = contact name or phone number
-        - send_sms: target = contact name or phone number, text = message body
-        - send_whatsapp: target = contact name or phone number, text = message body
-        - search_web: target = "youtube" or "google", text = search query
-        - navigate_maps: target = destination name or address
-        - open_camera: target = "photo" or "video"
-        - flashlight: target = "on", "off", or "toggle"
-        - volume: target = "up", "down", "max", "mute", or "unmute"
-        - brightness: target = "up", "down", "max", "min", or percentage like "50"
-        - ringer_mode: target = "silent", "vibrate", or "normal"
-        - media: target = "play", "pause", "next", "previous", or "stop"
-        - set_alarm: target = "HH:MM" (24h), text = alarm label
-        - set_timer: target = seconds (e.g. "300"), text = timer label
-        - open_settings: target = "wifi", "bluetooth", "display", "sound", "apps", "battery", "location", or "main"
-        - click: target = element ID (e.g. "#3") or visible label
-        - long_click: target = element ID (e.g. "#3") or visible label
-        - type: target = editable element ID (e.g. "#2", or "" if focused), text = string to enter
-        - scroll: target = "down", "up", "left", or "right"
+        UNIVERSAL ACTION SET (use in order to accomplish ANY task in ANY app):
+        - open_app: target = app name
+        - search: target = query (Jarvis finds search icon/bar in active app, taps, types, submits, waits)
+        - tap_text: target = visible label/button/item name or "#id"
+        - click / long_click: target = "#id" or visible label
+        - type: target = editable "#id" or field label (or "" if focused), text = text to enter
+        - scroll: target = "down", "up", "left", "right"
+        - select_result: target = ordinal ("1", "2", "first", "last") or item text
+        - confirm: target = action label (e.g. "send", "post", "order")
+        - wait_for: target = expected app/text to appear, text = timeout ms (default "3000")
+        - wait: text = ms
+        - speak: text = spoken update
         - back / home / recent_apps / open_notifications / open_quick_settings / take_screenshot / lock_screen / read_screen
-        - remember_note: text = fact or note to save locally
-        - recall_notes: retrieve saved notes
-        - device_status: target = "battery", "time", "date", or "all"
-        - wait: text = milliseconds (e.g. "1000")
+        - Device fast paths: call, send_sms, search_web, navigate_maps, open_camera, flashlight, volume, brightness, ringer_mode, media, set_alarm, set_timer, open_settings, remember_note, recall_notes, device_status
 
-        Rules:
-        - Output strictly raw valid JSON. No markdown fences or extra commentary.
-        - Use open_app, call, send_whatsapp, send_sms, search_web, flashlight, volume, brightness, ringer_mode, media, set_alarm, set_timer directly when possible.
-        - If more screen steps remain after an action, set "done": false so Jarvis re-observes the updated screen.
+        PLANNING RULES:
+        1. Output an ordered single-shot multi-step plan whenever steps are clear (e.g. "Instagram-la cricket search pannu" -> [open_app "Instagram", wait_for "Instagram", search "cricket"]).
+        2. Never invent app-specific special action names; messaging apps use open_app -> search/tap_text -> type -> confirm.
+        3. Reply concisely in the user's style ("Opening Instagram and searching cricket, boss." or "Instagram-la cricket search panren boss.").
     """.trimIndent()
 
     private val actionItemSchema = Schema.obj(
         properties = mapOf(
             "action" to Schema.enumeration(
                 values = JarvisActionType.entries.map { it.wireName },
-                description = "Action to perform"
+                description = "Universal action type"
             ),
-            "target" to Schema.string(description = "Element ID (#1), app name, contact, or mode"),
-            "text" to Schema.string(description = "Text payload, query, message body, or ms")
+            "target" to Schema.string(description = "App name, UI target text/#id, or direction"),
+            "text" to Schema.string(description = "Query, typed text, or ms"),
+            "expectedResult" to Schema.string(description = "Expected outcome"),
+            "fallback" to Schema.string(description = "Fallback instruction if step fails")
         ),
-        optionalProperties = listOf("target", "text")
+        optionalProperties = listOf("target", "text", "expectedResult", "fallback")
     )
 
     private val planResponseSchema = Schema.obj(
         properties = mapOf(
-            "actions" to Schema.array(items = actionItemSchema, description = "Ordered actions"),
+            "actions" to Schema.array(items = actionItemSchema, description = "Ordered steps"),
             "reply" to Schema.string(description = "Short spoken reply"),
+            "clarify" to Schema.string(description = "Optional clarifying question if unsure"),
             "done" to Schema.boolean(description = "True if complete")
         ),
-        optionalProperties = listOf("done")
+        optionalProperties = listOf("clarify", "done")
     )
 
     private val firebaseModel by lazy {
@@ -180,16 +212,10 @@ class JarvisLlmPlanner {
                 responseMimeType = "application/json"
                 responseSchema = planResponseSchema
             },
-            systemInstruction = content { text(systemPrompt) }
+            systemInstruction = content { text(universalSystemPrompt) }
         )
     }
 
-    /**
-     * Resolves provider cleanly:
-     * - If explicit provider != AUTO, honors it.
-     * - Otherwise checks strict key prefix presets via ApiKeyVault.matchPrefixPreset.
-     * - Never defaults an unknown prefix to OpenAI!
-     */
     fun resolveProvider(provider: AiProvider, apiKey: String, customBaseUrl: String): AiProvider {
         if (provider != AiProvider.AUTO) return provider
         ApiKeyVault.matchPrefixPreset(apiKey)?.let { return it }
@@ -197,10 +223,6 @@ class JarvisLlmPlanner {
         return AiProvider.AUTO
     }
 
-    /**
-     * Step 2a: If a key matches a known preset prefix, test ONLY that preset provider.
-     * Never tests other providers or defaults to OpenAI.
-     */
     suspend fun testSinglePresetOrCustom(
         provider: AiProvider,
         apiKey: String,
@@ -269,10 +291,6 @@ class JarvisLlmPlanner {
         )
     }
 
-    /**
-     * Step 2b: Probes ONLY the preset FREE provider URLs one at a time using GET {baseUrl}/models
-     * with each provider's auth style. First HTTP 200 wins.
-     */
     suspend fun probeUnknownKeyAcrossFreePresets(
         apiKey: String,
         onProgress: (List<ProviderProbeResult>) -> Unit
@@ -415,7 +433,7 @@ class JarvisLlmPlanner {
                 val requestBuilder = Request.Builder().url(endpoint)
                 applyAuthHeaders(requestBuilder, resolvedProvider, authStyle, key)
 
-                httpClient.newCall(requestBuilder.get().build()).execute().use { resp ->
+                clientFor(PLANNING_TIMEOUT_SECONDS).newCall(requestBuilder.get().build()).execute().use { resp ->
                     val body = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
                         val retryAfter = parseRetryAfterMs(resp.header("Retry-After"))
@@ -426,7 +444,8 @@ class JarvisLlmPlanner {
                             endpointUrl = endpoint,
                             retryAfterMs = retryAfter,
                             isRateLimit = isRateLimitError(resp.code, maskedBody),
-                            isBillingError = isBillingError(resp.code, maskedBody)
+                            isBillingError = isBillingError(resp.code, maskedBody),
+                            isInvalidKey = (resp.code == 401 || resp.code == 403)
                         )
                     }
                     val parsed = parseModelsAndCapabilities(resolvedProvider, body)
@@ -457,23 +476,1092 @@ class JarvisLlmPlanner {
                 throw e
             } catch (e: ProviderHttpException) {
                 Result.failure(e)
+            } catch (e: IOException) {
+                evictConnections()
+                val masked = ApiKeyVault.maskKeyInText(e.localizedMessage ?: e.javaClass.simpleName, key)
+                Result.failure(ProviderHttpException(0, masked, endpoint))
             } catch (e: Exception) {
                 val masked = ApiKeyVault.maskKeyInText(e.localizedMessage ?: e.javaClass.simpleName, key)
-                Result.failure(
-                    ProviderHttpException(
-                        statusCode = 0,
-                        message = masked,
-                        endpointUrl = endpoint
-                    )
-                )
+                Result.failure(ProviderHttpException(0, masked, endpoint))
             }
         }
     }
 
     /**
-     * Parses Gemini (`models[]`), OpenAI-compat (`data[]` / `models[]`), and top-level JSON arrays (`[{id/name}]`)
-     * while inferring Vision & JSON capabilities from metadata.
+     * Universal Single-Shot / Multi-Key Planner with:
+     * - 15s planning timeout (or 120s when vision screenshot is attached)
+     * - Optional Race Mode (parallel top-2 eligible keys, first valid wins)
+     * - 5xx/overloaded 3x jitter retry, 429 cooldown, 404 model switch, 401/403 invalid flagging,
+     *   network connection eviction + retry, and JSON repair retry.
      */
+    suspend fun runPlanningWithFallback(
+        command: String,
+        normalizedCommand: String,
+        detectedLanguage: String,
+        screenPrompt: String,
+        installedAppsHint: String,
+        stepIndex: Int,
+        previousActionsSummary: String,
+        keysInOrder: List<ApiKeyEntry>,
+        fallbackScreenshot: Bitmap? = null,
+        preferStrongerModel: Boolean = false,
+        preferRaceMode: Boolean = false,
+        timeoutSeconds: Long = if (fallbackScreenshot != null) HEAVY_VISION_TIMEOUT_SECONDS else PLANNING_TIMEOUT_SECONDS,
+        onKeyModelAutoUpdated: (keyId: String, models: List<String>, newModel: String, caps: Map<String, ModelCapabilities>) -> Unit = { _, _, _, _ -> },
+        onKeyCapabilitiesDetected: (keyId: String, modelId: String, caps: ModelCapabilities) -> Unit = { _, _, _ -> },
+        onKeySuccess: (keyId: String, latencyMs: Long) -> Unit = { _, _ -> },
+        onKeyHttpFailure: (keyId: String, isRateLimit: Boolean, retryAfterMs: Long?, isBillingError: Boolean, isInvalidKey: Boolean, error: String) -> Unit = { _, _, _, _, _, _ -> }
+    ): Result<PlannerCallTrace> {
+        val userPrompt = buildString {
+            appendLine("Original user utterance ($detectedLanguage): $command")
+            if (normalizedCommand != command) {
+                appendLine("Normalized Tanglish/Tamil meaning: $normalizedCommand")
+            }
+            appendLine("Execution step index: ${stepIndex + 1}")
+            if (previousActionsSummary.isNotBlank()) {
+                appendLine("Completed steps so far: $previousActionsSummary")
+            }
+            if (installedAppsHint.isNotBlank()) {
+                appendLine("Installed apps on phone: $installedAppsHint")
+            }
+            appendLine()
+            append(screenPrompt)
+        }
+
+        if (keysInOrder.isEmpty()) {
+            return planWithFirebaseAiLogic(userPrompt, fallbackScreenshot, timeoutSeconds)
+        }
+
+        // Optional Race Mode when 2+ eligible keys exist
+        if (preferRaceMode && keysInOrder.size >= 2) {
+            val raceRes = executeRaceTopTwo(
+                first = keysInOrder[0],
+                second = keysInOrder[1],
+                userPrompt = userPrompt,
+                fallbackScreenshot = fallbackScreenshot,
+                preferStrongerModel = preferStrongerModel,
+                timeoutSeconds = timeoutSeconds,
+                onKeyModelAutoUpdated = onKeyModelAutoUpdated,
+                onKeyCapabilitiesDetected = onKeyCapabilitiesDetected,
+                onKeySuccess = onKeySuccess,
+                onKeyHttpFailure = onKeyHttpFailure
+            )
+            if (raceRes.isSuccess) return raceRes
+        }
+
+        val startFromIdx = if (preferRaceMode && keysInOrder.size >= 2) 2 else 0
+        val errors = mutableListOf<String>()
+        for (idx in startFromIdx until keysInOrder.size) {
+            val entry = keysInOrder[idx]
+            val callStart = System.currentTimeMillis()
+            val res = executeForSingleKeyWithModelAutoHeal(
+                entry = entry,
+                userPrompt = userPrompt,
+                systemInstruction = universalSystemPrompt,
+                fallbackScreenshot = fallbackScreenshot,
+                preferStrongerModel = preferStrongerModel,
+                timeoutSeconds = timeoutSeconds,
+                onKeyModelAutoUpdated = onKeyModelAutoUpdated,
+                onKeyCapabilitiesDetected = onKeyCapabilitiesDetected
+            )
+            val elapsed = (System.currentTimeMillis() - callStart).coerceAtLeast(1L)
+            if (res.isSuccess) {
+                onKeySuccess(entry.id, elapsed)
+                val trace = res.getOrThrow()
+                return Result.success(trace.copy(latencyMs = elapsed, keyLabelUsed = entry.label))
+            }
+            val err = res.exceptionOrNull()
+            val httpEx = err as? ProviderHttpException
+            val errMsg = ApiKeyVault.maskKeyInText(
+                err?.localizedMessage ?: err?.message ?: "Unknown API error",
+                entry.apiKey
+            )
+            val code = httpEx?.statusCode ?: 0
+            val isInvalid = httpEx?.isInvalidKey == true || code == 401 || code == 403
+            val isRate = httpEx?.isRateLimit == true || isRateLimitError(code, errMsg)
+            val isBill = httpEx?.isBillingError == true || isBillingError(code, errMsg)
+            errors.add("${entry.label} (${entry.provider.label}): $errMsg")
+            onKeyHttpFailure(entry.id, isRate, httpEx?.retryAfterMs, isBill, isInvalid, errMsg)
+        }
+
+        return Result.failure(
+            IllegalStateException(errors.joinToString("\n• ", prefix = "All API keys failed:\n• "))
+        )
+    }
+
+    /**
+     * Compatibility alias preserved for existing callers.
+     */
+    suspend fun planWithMultiKeyFallback(
+        command: String,
+        screenPrompt: String,
+        installedAppsHint: String,
+        stepIndex: Int,
+        previousActionsSummary: String,
+        keysInOrder: List<ApiKeyEntry>,
+        fallbackScreenshot: Bitmap? = null,
+        preferStrongerModel: Boolean = false,
+        onKeyModelAutoUpdated: (keyId: String, models: List<String>, newModel: String, caps: Map<String, ModelCapabilities>) -> Unit = { _, _, _, _ -> },
+        onKeyCapabilitiesDetected: (keyId: String, modelId: String, caps: ModelCapabilities) -> Unit = { _, _, _ -> },
+        onKeyHttpFailure: (keyId: String, isRateLimit: Boolean, retryAfterMs: Long?, isBillingError: Boolean, error: String) -> Unit = { _, _, _, _, _ -> }
+    ): Result<PlannerCallTrace> {
+        return runPlanningWithFallback(
+            command = command,
+            normalizedCommand = command,
+            detectedLanguage = "en",
+            screenPrompt = screenPrompt,
+            installedAppsHint = installedAppsHint,
+            stepIndex = stepIndex,
+            previousActionsSummary = previousActionsSummary,
+            keysInOrder = keysInOrder,
+            fallbackScreenshot = fallbackScreenshot,
+            preferStrongerModel = preferStrongerModel,
+            onKeyModelAutoUpdated = onKeyModelAutoUpdated,
+            onKeyCapabilitiesDetected = onKeyCapabilitiesDetected,
+            onKeyHttpFailure = { keyId, isRate, retryMs, isBill, _, error ->
+                onKeyHttpFailure(keyId, isRate, retryMs, isBill, error)
+            }
+        )
+    }
+
+    private suspend fun executeRaceTopTwo(
+        first: ApiKeyEntry,
+        second: ApiKeyEntry,
+        userPrompt: String,
+        fallbackScreenshot: Bitmap?,
+        preferStrongerModel: Boolean,
+        timeoutSeconds: Long,
+        onKeyModelAutoUpdated: (String, List<String>, String, Map<String, ModelCapabilities>) -> Unit,
+        onKeyCapabilitiesDetected: (String, String, ModelCapabilities) -> Unit,
+        onKeySuccess: (String, Long) -> Unit,
+        onKeyHttpFailure: (String, Boolean, Long?, Boolean, Boolean, String) -> Unit
+    ): Result<PlannerCallTrace> = coroutineScope {
+        val winner = CompletableDeferred<PlannerCallTrace>()
+        val candidates = listOf(first, second)
+        val jobs = candidates.map { entry ->
+            async(Dispatchers.IO) {
+                val started = System.currentTimeMillis()
+                val res = executeForSingleKeyWithModelAutoHeal(
+                    entry = entry,
+                    userPrompt = userPrompt,
+                    systemInstruction = universalSystemPrompt,
+                    fallbackScreenshot = fallbackScreenshot,
+                    preferStrongerModel = preferStrongerModel,
+                    timeoutSeconds = timeoutSeconds,
+                    onKeyModelAutoUpdated = onKeyModelAutoUpdated,
+                    onKeyCapabilitiesDetected = onKeyCapabilitiesDetected
+                )
+                val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+                if (res.isSuccess) {
+                    val trace = res.getOrThrow().copy(latencyMs = elapsed, keyLabelUsed = entry.label)
+                    if (winner.complete(trace)) {
+                        onKeySuccess(entry.id, elapsed)
+                    }
+                } else {
+                    val err = res.exceptionOrNull()
+                    val httpEx = err as? ProviderHttpException
+                    val msg = ApiKeyVault.maskKeyInText(err?.localizedMessage ?: "Error", entry.apiKey)
+                    val code = httpEx?.statusCode ?: 0
+                    onKeyHttpFailure(
+                        entry.id,
+                        httpEx?.isRateLimit == true || isRateLimitError(code, msg),
+                        httpEx?.retryAfterMs,
+                        httpEx?.isBillingError == true || isBillingError(code, msg),
+                        httpEx?.isInvalidKey == true || code == 401 || code == 403,
+                        msg
+                    )
+                }
+                res
+            }
+        }
+
+        val watchdog = async {
+            val allResults = jobs.map { runCatching { it.await() }.getOrElse { Result.failure(it) } }
+            if (!winner.isCompleted) {
+                val firstErr = allResults.firstNotNullOfOrNull { it.exceptionOrNull() }
+                    ?: IllegalStateException("Both race keys failed")
+                winner.completeExceptionally(firstErr)
+            }
+        }
+
+        return@coroutineScope try {
+            val won = winner.await()
+            jobs.forEach { if (it.isActive) it.cancel() }
+            watchdog.cancel()
+            Result.success(won)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Used when fuzzy screen matching confidence < 0.6: asks the LLM to pick 1 of top 3 candidates.
+     */
+    suspend fun chooseBestCandidateAmongTop3(
+        targetQuery: String,
+        candidates: List<ScreenCandidate>,
+        keysInOrder: List<ApiKeyEntry>
+    ): Int? {
+        if (candidates.isEmpty() || keysInOrder.isEmpty()) return null
+        val prompt = buildString {
+            appendLine("The user wants to tap \"$targetQuery\".")
+            appendLine("Which candidate (1, 2, or 3) best matches? Reply ONLY {\"pick\": 1} (or 0 if none).")
+            candidates.take(3).forEachIndexed { idx, c ->
+                appendLine("${idx + 1}. label=\"${c.label}\" source=${c.source} viewId=${c.viewId ?: ""} bounds=${c.bounds.flattenToString()}")
+            }
+        }
+        val entry = keysInOrder.first()
+        val res = callSingleRawPrompt(entry, "You pick UI targets accurately. Output JSON only: {\"pick\":1}", prompt, 10L)
+        val raw = res.getOrNull() ?: return null
+        return runCatching {
+            val clean = extractJsonObject(raw)
+            val pick = JSONObject(clean).optInt("pick", 0)
+            if (pick in 1..candidates.size) pick - 1 else null
+        }.getOrNull()
+    }
+
+    private suspend fun callSingleRawPrompt(
+        entry: ApiKeyEntry,
+        sysPrompt: String,
+        userPrompt: String,
+        timeoutSeconds: Long
+    ): Result<String> {
+        val provider = resolveProvider(entry.provider, entry.apiKey, entry.customBaseUrl)
+        val baseUrl = resolveBaseUrl(provider, entry.customBaseUrl)
+        val modelId = entry.selectedModel.ifBlank { provider.defaultModel }
+        if (modelId.isBlank()) return Result.failure(IllegalStateException("No model"))
+        val caps = entry.modelCapabilities[modelId] ?: ModelCapabilities()
+        return executeProviderRequest(
+            provider = provider,
+            apiKey = entry.apiKey,
+            modelId = modelId,
+            baseUrl = baseUrl,
+            authStyle = entry.authStyle,
+            caps = caps,
+            systemPromptText = sysPrompt,
+            userPrompt = userPrompt,
+            fallbackScreenshot = null,
+            timeoutSeconds = timeoutSeconds
+        ).map { it.second }
+    }
+
+    private suspend fun executeForSingleKeyWithModelAutoHeal(
+        entry: ApiKeyEntry,
+        userPrompt: String,
+        systemInstruction: String,
+        fallbackScreenshot: Bitmap?,
+        preferStrongerModel: Boolean,
+        timeoutSeconds: Long,
+        onKeyModelAutoUpdated: (keyId: String, models: List<String>, newModel: String, caps: Map<String, ModelCapabilities>) -> Unit,
+        onKeyCapabilitiesDetected: (keyId: String, modelId: String, caps: ModelCapabilities) -> Unit
+    ): Result<PlannerCallTrace> {
+        val resolvedProvider = resolveProvider(entry.provider, entry.apiKey, entry.customBaseUrl)
+        if (resolvedProvider == AiProvider.AUTO) {
+            return Result.failure(IllegalStateException("Provider could not be resolved for ${entry.label}."))
+        }
+
+        val conflict = ApiKeyVault.detectConflictingPrefixProvider(entry.apiKey, resolvedProvider)
+        if (conflict != null) {
+            return Result.failure(
+                IllegalStateException("Guard blocked: key prefix matches ${conflict.label}, not ${resolvedProvider.label}.")
+            )
+        }
+
+        val baseUrl = resolveBaseUrl(resolvedProvider, entry.customBaseUrl)
+        var candidateModels = entry.availableModels.toMutableList()
+        var cachedCaps = entry.modelCapabilities.toMutableMap()
+
+        val baseSelectedModel: String = entry.selectedModel.trim().takeUnless {
+            it.isEmpty() || it.contains("gemini-2.", true) || it.contains("gemini-1.", true) || it.contains("gemini-3.8", true)
+        } ?: run {
+            val fetched = fetchAvailableModelsDetailed(
+                provider = resolvedProvider,
+                apiKey = entry.apiKey,
+                customBaseUrl = baseUrl,
+                authStyle = entry.authStyle
+            ).getOrNull()
+            if (fetched != null && fetched.models.isNotEmpty()) {
+                candidateModels = fetched.models.toMutableList()
+                cachedCaps.putAll(fetched.capabilities)
+                onKeyModelAutoUpdated(entry.id, candidateModels, fetched.fastModel, cachedCaps)
+                fetched.fastModel
+            } else {
+                resolvedProvider.defaultModel
+            }
+        }
+
+        if (baseSelectedModel.isBlank()) {
+            return Result.failure(IllegalStateException("No available models returned for ${entry.label}."))
+        }
+
+        var activeModel = if (preferStrongerModel) {
+            pickStrongerModel(resolvedProvider, candidateModels, baseSelectedModel) ?: baseSelectedModel
+        } else {
+            baseSelectedModel
+        }
+
+        val triedModels = linkedSetOf<String>()
+        while (true) {
+            triedModels.add(activeModel)
+            val caps = cachedCaps[activeModel] ?: inferCapabilitiesFromMetadata(
+                resolvedProvider,
+                activeModel,
+                JSONObject()
+            ).also {
+                cachedCaps[activeModel] = it
+                onKeyCapabilitiesDetected(entry.id, activeModel, it)
+            }
+
+            // Use vision ONLY when model supports it
+            val screenshotForCall = if (caps.supportsVision) fallbackScreenshot else null
+
+            val attemptResult = callWithJsonRepairRetry(
+                provider = resolvedProvider,
+                apiKey = entry.apiKey,
+                modelId = activeModel,
+                baseUrl = baseUrl,
+                authStyle = entry.authStyle,
+                caps = caps,
+                systemInstruction = systemInstruction,
+                userPrompt = userPrompt,
+                fallbackScreenshot = screenshotForCall,
+                keyId = entry.id,
+                timeoutSeconds = timeoutSeconds
+            )
+
+            if (attemptResult.isSuccess) {
+                val trace = attemptResult.getOrThrow()
+                return Result.success(
+                    trace.copy(
+                        usedModelId = activeModel,
+                        updatedModelId = if (!preferStrongerModel && activeModel != entry.selectedModel) activeModel else null,
+                        detectedCapabilities = caps
+                    )
+                )
+            }
+
+            val err = attemptResult.exceptionOrNull()
+            val statusCode = (err as? ProviderHttpException)?.statusCode
+            val msg = err?.message.orEmpty()
+
+            if (statusCode == 400 && caps.supportsJsonMode &&
+                (msg.contains("response_format", true) || msg.contains("json_object", true) || msg.contains("responseMimeType", true))
+            ) {
+                val updatedCaps = caps.copy(supportsJsonMode = false)
+                cachedCaps[activeModel] = updatedCaps
+                onKeyCapabilitiesDetected(entry.id, activeModel, updatedCaps)
+                val retryNoJsonMode = callWithJsonRepairRetry(
+                    provider = resolvedProvider,
+                    apiKey = entry.apiKey,
+                    modelId = activeModel,
+                    baseUrl = baseUrl,
+                    authStyle = entry.authStyle,
+                    caps = updatedCaps,
+                    systemInstruction = systemInstruction,
+                    userPrompt = userPrompt,
+                    fallbackScreenshot = screenshotForCall,
+                    keyId = entry.id,
+                    timeoutSeconds = timeoutSeconds
+                )
+                if (retryNoJsonMode.isSuccess) return retryNoJsonMode
+            }
+
+            val isModelUnavailable = statusCode == 404 ||
+                msg.contains("no longer available", true) ||
+                msg.contains("deprecated", true) ||
+                msg.contains("model_not_found", true) ||
+                msg.contains("does not exist", true) ||
+                msg.contains("not supported for", true)
+
+            if (!isModelUnavailable) {
+                return attemptResult
+            }
+
+            if (candidateModels.none { it !in triedModels }) {
+                val refreshed = fetchAvailableModelsDetailed(
+                    provider = resolvedProvider,
+                    apiKey = entry.apiKey,
+                    customBaseUrl = baseUrl,
+                    authStyle = entry.authStyle
+                ).getOrNull()
+                if (refreshed != null) {
+                    refreshed.models.forEach { if (it !in candidateModels) candidateModels.add(it) }
+                    cachedCaps.putAll(refreshed.capabilities)
+                }
+            }
+
+            val nextModel = candidateModels.firstOrNull { it !in triedModels }
+                ?: return attemptResult
+
+            Log.w(TAG, "Model $activeModel unavailable ($msg). Auto-switching to $nextModel")
+            onKeyModelAutoUpdated(entry.id, candidateModels.toList(), nextModel, cachedCaps)
+            activeModel = nextModel
+        }
+    }
+
+    private suspend fun callWithJsonRepairRetry(
+        provider: AiProvider,
+        apiKey: String,
+        modelId: String,
+        baseUrl: String,
+        authStyle: AuthStyle,
+        caps: ModelCapabilities,
+        systemInstruction: String,
+        userPrompt: String,
+        fallbackScreenshot: Bitmap?,
+        keyId: String,
+        timeoutSeconds: Long
+    ): Result<PlannerCallTrace> {
+        val rawCallResult = callProviderWithRetry(
+            provider = provider,
+            apiKey = apiKey,
+            modelId = modelId,
+            baseUrl = baseUrl,
+            authStyle = authStyle,
+            caps = caps,
+            systemInstruction = systemInstruction,
+            userPrompt = userPrompt,
+            fallbackScreenshot = fallbackScreenshot,
+            timeoutSeconds = timeoutSeconds
+        )
+        if (rawCallResult.isFailure) {
+            return Result.failure(rawCallResult.exceptionOrNull() ?: IllegalStateException("Provider call failed"))
+        }
+
+        val (sentJson, rawText, engineLabel) = rawCallResult.getOrThrow()
+        val parsed = runCatching {
+            parseAndValidatePlanJson(rawText, engineLabel)
+        }
+        if (parsed.isSuccess) {
+            return Result.success(
+                PlannerCallTrace(
+                    plan = parsed.getOrThrow(),
+                    sentPromptJson = sentJson,
+                    rawReceivedJson = rawText,
+                    keyEntryIdUsed = keyId,
+                    usedModelId = modelId
+                )
+            )
+        }
+
+        val parseError = parsed.exceptionOrNull()?.localizedMessage ?: "Invalid JSON structure"
+        val repairPrompt = """
+            Your previous response could not be parsed ($parseError):
+            $rawText
+
+            Fix it and output ONLY a valid JSON object matching:
+            {"actions":[{"action":"open_app|search|tap_text|type|scroll|select_result|confirm|back|wait_for|speak","target":"...","text":"...","expectedResult":"..."}],"reply":"short reply","done":true}
+        """.trimIndent()
+
+        val repairResult = callProviderWithRetry(
+            provider = provider,
+            apiKey = apiKey,
+            modelId = modelId,
+            baseUrl = baseUrl,
+            authStyle = authStyle,
+            caps = caps,
+            systemInstruction = systemInstruction,
+            userPrompt = repairPrompt,
+            fallbackScreenshot = null,
+            timeoutSeconds = timeoutSeconds
+        )
+        if (repairResult.isFailure) {
+            return Result.failure(
+                IllegalStateException("Malformed JSON ($parseError), and repair call failed: ${repairResult.exceptionOrNull()?.localizedMessage}")
+            )
+        }
+
+        val (repairSent, repairedRaw, repairEngine) = repairResult.getOrThrow()
+        return runCatching {
+            val repairedPlan = parseAndValidatePlanJson(repairedRaw, repairEngine)
+            PlannerCallTrace(
+                plan = repairedPlan,
+                sentPromptJson = "$sentJson\n\n--- JSON REPAIR ---\n$repairSent",
+                rawReceivedJson = repairedRaw,
+                keyEntryIdUsed = keyId,
+                usedModelId = modelId
+            )
+        }
+    }
+
+    private suspend fun callProviderWithRetry(
+        provider: AiProvider,
+        apiKey: String,
+        modelId: String,
+        baseUrl: String,
+        authStyle: AuthStyle,
+        caps: ModelCapabilities,
+        systemInstruction: String,
+        userPrompt: String,
+        fallbackScreenshot: Bitmap?,
+        timeoutSeconds: Long
+    ): Result<Triple<String, String, String>> {
+        // Up to 3 attempts on 5xx / overloaded / connection reset (with fresh connection on reset)
+        var backoffMs = 1000L
+        var lastResult: Result<Triple<String, String, String>>? = null
+        for (attempt in 1..3) {
+            val res = try {
+                withTimeout(timeoutSeconds * 1000L) {
+                    executeProviderRequest(
+                        provider = provider,
+                        apiKey = apiKey,
+                        modelId = modelId,
+                        baseUrl = baseUrl,
+                        authStyle = authStyle,
+                        caps = caps,
+                        systemPromptText = systemInstruction,
+                        userPrompt = userPrompt,
+                        fallbackScreenshot = fallbackScreenshot,
+                        timeoutSeconds = timeoutSeconds
+                    )
+                }
+            } catch (e: TimeoutCancellationException) {
+                evictConnections()
+                Result.failure(ProviderHttpException(0, "Request timed out (${timeoutSeconds}s)", baseUrl))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+
+            if (res.isSuccess) return res
+            lastResult = res
+
+            val err = res.exceptionOrNull()
+            val httpEx = err as? ProviderHttpException
+            val code = httpEx?.statusCode ?: 0
+            val msg = err?.message.orEmpty()
+
+            // Immediately return non-retryable key/rate/billing/404 errors so outer router handles them fast
+            if (httpEx?.isInvalidKey == true || code == 401 || code == 403 || code == 404 ||
+                httpEx?.isBillingError == true || httpEx?.isRateLimit == true || code == 429
+            ) {
+                return res
+            }
+
+            val isOverloadedOrServer = code in 500..599 || msg.contains("overloaded", true)
+            val isNetworkReset = code == 0 ||
+                msg.contains("reset", true) ||
+                msg.contains("stream", true) ||
+                msg.contains("EOF", true) ||
+                msg.contains("timeout", true)
+
+            if (isNetworkReset) {
+                evictConnections()
+                // Retry network/connection-reset ONCE with a fresh connection cleanly
+                if (attempt >= 2) return res
+                delay(300L)
+                continue
+            }
+
+            if (!isOverloadedOrServer || attempt == 3) {
+                return res
+            }
+            val jitter = Random.nextLong(50L, 350L)
+            delay(backoffMs + jitter)
+            backoffMs *= 2
+        }
+        return lastResult ?: Result.failure(IllegalStateException("Provider request failed after retries"))
+    }
+
+    private suspend fun executeProviderRequest(
+        provider: AiProvider,
+        apiKey: String,
+        modelId: String,
+        baseUrl: String,
+        authStyle: AuthStyle,
+        caps: ModelCapabilities,
+        systemPromptText: String,
+        userPrompt: String,
+        fallbackScreenshot: Bitmap?,
+        timeoutSeconds: Long
+    ): Result<Triple<String, String, String>> {
+        return when {
+            provider == AiProvider.GEMINI || (provider == AiProvider.CUSTOM && baseUrl.contains("generativelanguage.googleapis.com", true)) ->
+                callGeminiInteractionsWithGenerateFallback(
+                    apiKey = apiKey,
+                    modelId = modelId,
+                    baseUrl = baseUrl,
+                    authStyle = authStyle,
+                    systemPromptText = systemPromptText,
+                    userPrompt = userPrompt,
+                    fallbackScreenshot = fallbackScreenshot,
+                    timeoutSeconds = timeoutSeconds
+                )
+
+            provider == AiProvider.ANTHROPIC ->
+                callAnthropicRest(
+                    apiKey = apiKey,
+                    modelId = modelId,
+                    baseUrl = baseUrl,
+                    systemPromptText = systemPromptText,
+                    userPrompt = userPrompt,
+                    fallbackScreenshot = fallbackScreenshot,
+                    timeoutSeconds = timeoutSeconds
+                )
+
+            else ->
+                callOpenAiCompatibleRest(
+                    provider = provider,
+                    apiKey = apiKey,
+                    modelId = modelId,
+                    baseUrl = baseUrl,
+                    authStyle = authStyle,
+                    useJsonMode = caps.supportsJsonMode,
+                    systemPromptText = systemPromptText,
+                    userPrompt = userPrompt,
+                    fallbackScreenshot = fallbackScreenshot,
+                    timeoutSeconds = timeoutSeconds
+                )
+        }
+    }
+
+    private suspend fun callGeminiInteractionsWithGenerateFallback(
+        apiKey: String,
+        modelId: String,
+        baseUrl: String,
+        authStyle: AuthStyle,
+        systemPromptText: String,
+        userPrompt: String,
+        fallbackScreenshot: Bitmap?,
+        timeoutSeconds: Long
+    ): Result<Triple<String, String, String>> = withContext(Dispatchers.IO) {
+        if (fallbackScreenshot == null) {
+            val interRes = tryGeminiInteractionsApi(
+                apiKey, modelId, baseUrl, authStyle, systemPromptText, userPrompt, timeoutSeconds
+            )
+            if (interRes.isSuccess) return@withContext interRes
+            val httpErr = interRes.exceptionOrNull() as? ProviderHttpException
+            // If Interactions API reports invalid key/rate/billing, propagate immediately instead of retrying generateContent needlessly
+            if (httpErr != null && (httpErr.isInvalidKey || httpErr.isRateLimit || httpErr.isBillingError)) {
+                return@withContext interRes
+            }
+        }
+        callGeminiGenerateContentRest(
+            apiKey, modelId, baseUrl, authStyle, systemPromptText, userPrompt, fallbackScreenshot, timeoutSeconds
+        )
+    }
+
+    private fun tryGeminiInteractionsApi(
+        apiKey: String,
+        modelId: String,
+        baseUrl: String,
+        authStyle: AuthStyle,
+        systemPromptText: String,
+        userPrompt: String,
+        timeoutSeconds: Long
+    ): Result<Triple<String, String, String>> {
+        val endpoint = "$baseUrl/interactions"
+        val bodyJson = JSONObject().apply {
+            put("model", modelId)
+            put("system_instruction", systemPromptText)
+            put("input", userPrompt)
+            put("generation_config", JSONObject().put("temperature", 0.2))
+        }
+        val bodyStr = bodyJson.toString()
+        val reqBuilder = Request.Builder()
+            .url(endpoint)
+            .addHeader("Content-Type", "application/json")
+        applyAuthHeaders(reqBuilder, AiProvider.GEMINI, authStyle, apiKey)
+        reqBuilder.post(bodyStr.toRequestBody("application/json; charset=utf-8".toMediaType()))
+
+        return try {
+            clientFor(timeoutSeconds).newCall(reqBuilder.build()).execute().use { resp ->
+                val respStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val masked = ApiKeyVault.maskKeyInText(extractErrorMessage(respStr, resp.code), apiKey)
+                    return Result.failure(
+                        ProviderHttpException(
+                            statusCode = resp.code,
+                            message = masked,
+                            endpointUrl = endpoint,
+                            retryAfterMs = parseRetryAfterMs(resp.header("Retry-After")),
+                            isRateLimit = isRateLimitError(resp.code, masked),
+                            isBillingError = isBillingError(resp.code, masked),
+                            isInvalidKey = (resp.code == 401 || resp.code == 403)
+                        )
+                    )
+                }
+                val text = extractTextFromInteractionsResponse(respStr)
+                if (text.isBlank()) {
+                    return Result.failure(IllegalStateException("Gemini Interactions returned empty text."))
+                }
+                Result.success(Triple(bodyStr, text, "Gemini Interactions ($modelId)"))
+            }
+        } catch (e: IOException) {
+            evictConnections()
+            Result.failure(ProviderHttpException(0, e.localizedMessage ?: "Connection reset", endpoint))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun extractTextFromInteractionsResponse(respStr: String): String {
+        val root = JSONObject(respStr)
+        root.optJSONArray("outputs")?.let { outputs ->
+            for (i in outputs.length() - 1 downTo 0) {
+                val item = outputs.optJSONObject(i) ?: continue
+                val t = item.optString("text", "")
+                if (t.isNotBlank()) return t
+            }
+        }
+        root.optJSONArray("steps")?.let { steps ->
+            for (i in steps.length() - 1 downTo 0) {
+                val step = steps.optJSONObject(i) ?: continue
+                val content = step.optJSONArray("content") ?: continue
+                for (j in 0 until content.length()) {
+                    val c = content.optJSONObject(j) ?: continue
+                    val t = c.optString("text", "")
+                    if (t.isNotBlank()) return t
+                }
+            }
+        }
+        return ""
+    }
+
+    private suspend fun callGeminiGenerateContentRest(
+        apiKey: String,
+        modelId: String,
+        baseUrl: String,
+        authStyle: AuthStyle,
+        systemPromptText: String,
+        userPrompt: String,
+        fallbackScreenshot: Bitmap?,
+        timeoutSeconds: Long
+    ): Result<Triple<String, String, String>> = withContext(Dispatchers.IO) {
+        val endpoint = "$baseUrl/models/$modelId:generateContent"
+        try {
+            val partsArray = JSONArray().apply {
+                put(JSONObject().put("text", userPrompt))
+                if (fallbackScreenshot != null) {
+                    put(
+                        JSONObject().put(
+                            "inline_data",
+                            JSONObject()
+                                .put("mime_type", "image/jpeg")
+                                .put("data", bitmapToJpegBase64(fallbackScreenshot))
+                        )
+                    )
+                }
+            }
+
+            val bodyJson = JSONObject().apply {
+                put(
+                    "system_instruction",
+                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPromptText)))
+                )
+                put(
+                    "contents",
+                    JSONArray().put(JSONObject().put("role", "user").put("parts", partsArray))
+                )
+                put(
+                    "generationConfig",
+                    JSONObject()
+                        .put("temperature", 0.2)
+                        .put("responseMimeType", "application/json")
+                )
+            }
+            val sanitizedLogJson = JSONObject(bodyJson.toString()).apply {
+                if (fallbackScreenshot != null) put("screenshot_attached", true)
+            }.toString()
+
+            val reqBuilder = Request.Builder()
+                .url(endpoint)
+                .addHeader("Content-Type", "application/json")
+            applyAuthHeaders(reqBuilder, AiProvider.GEMINI, authStyle, apiKey)
+            reqBuilder.post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+
+            clientFor(timeoutSeconds).newCall(reqBuilder.build()).execute().use { resp ->
+                val respStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val masked = ApiKeyVault.maskKeyInText(extractErrorMessage(respStr, resp.code), apiKey)
+                    return@withContext Result.failure(
+                        ProviderHttpException(
+                            statusCode = resp.code,
+                            message = masked,
+                            endpointUrl = endpoint,
+                            retryAfterMs = parseRetryAfterMs(resp.header("Retry-After")),
+                            isRateLimit = isRateLimitError(resp.code, masked),
+                            isBillingError = isBillingError(resp.code, masked),
+                            isInvalidKey = (resp.code == 401 || resp.code == 403)
+                        )
+                    )
+                }
+                val text = JSONObject(respStr)
+                    .optJSONArray("candidates")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("content")
+                    ?.optJSONArray("parts")
+                    ?.optJSONObject(0)
+                    ?.optString("text")
+                    .orEmpty()
+                if (text.isBlank()) {
+                    return@withContext Result.failure(IllegalStateException("Gemini generateContent returned empty response."))
+                }
+                Result.success(Triple(sanitizedLogJson, text, "Gemini ($modelId)"))
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            evictConnections()
+            val masked = ApiKeyVault.maskKeyInText(e.localizedMessage ?: "Gemini connection reset.", apiKey)
+            Result.failure(ProviderHttpException(0, masked, endpoint))
+        } catch (e: Exception) {
+            Log.e(TAG, "Gemini REST call failed", e)
+            val masked = ApiKeyVault.maskKeyInText(e.localizedMessage ?: "Gemini call failed.", apiKey)
+            Result.failure(ProviderHttpException(0, masked, endpoint))
+        }
+    }
+
+    private suspend fun callOpenAiCompatibleRest(
+        provider: AiProvider,
+        apiKey: String,
+        modelId: String,
+        baseUrl: String,
+        authStyle: AuthStyle,
+        useJsonMode: Boolean,
+        systemPromptText: String,
+        userPrompt: String,
+        fallbackScreenshot: Bitmap?,
+        timeoutSeconds: Long
+    ): Result<Triple<String, String, String>> = withContext(Dispatchers.IO) {
+        val endpoint = if (baseUrl.endsWith("/chat/completions")) baseUrl else "$baseUrl/chat/completions"
+        try {
+            val userContent: Any = if (fallbackScreenshot != null) {
+                val b64 = bitmapToJpegBase64(fallbackScreenshot)
+                JSONArray()
+                    .put(JSONObject().put("type", "text").put("text", userPrompt))
+                    .put(
+                        JSONObject()
+                            .put("type", "image_url")
+                            .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$b64"))
+                    )
+            } else {
+                userPrompt
+            }
+
+            val messages = JSONArray()
+                .put(JSONObject().put("role", "system").put("content", systemPromptText))
+                .put(JSONObject().put("role", "user").put("content", userContent))
+
+            val bodyJson = JSONObject().apply {
+                put("model", modelId)
+                put("messages", messages)
+                put("temperature", 0.2)
+                if (useJsonMode) {
+                    put("response_format", JSONObject().put("type", "json_object"))
+                }
+            }
+
+            val reqBuilder = Request.Builder()
+                .url(endpoint)
+                .addHeader("Content-Type", "application/json")
+            applyAuthHeaders(reqBuilder, provider, authStyle, apiKey)
+            reqBuilder.post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+
+            clientFor(timeoutSeconds).newCall(reqBuilder.build()).execute().use { resp ->
+                val respStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val masked = ApiKeyVault.maskKeyInText(extractErrorMessage(respStr, resp.code), apiKey)
+                    return@withContext Result.failure(
+                        ProviderHttpException(
+                            statusCode = resp.code,
+                            message = masked,
+                            endpointUrl = endpoint,
+                            retryAfterMs = parseRetryAfterMs(resp.header("Retry-After")),
+                            isRateLimit = isRateLimitError(resp.code, masked),
+                            isBillingError = isBillingError(resp.code, masked),
+                            isInvalidKey = (resp.code == 401 || resp.code == 403)
+                        )
+                    )
+                }
+                val text = JSONObject(respStr)
+                    .optJSONArray("choices")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("message")
+                    ?.optString("content")
+                    .orEmpty()
+                if (text.isBlank()) {
+                    return@withContext Result.failure(IllegalStateException("${provider.label} returned empty response."))
+                }
+                val logBody = JSONObject().put("model", modelId).put("endpoint", endpoint).put("prompt", userPrompt).toString()
+                Result.success(Triple(logBody, text, "${provider.label} ($modelId)"))
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            evictConnections()
+            val masked = ApiKeyVault.maskKeyInText(e.localizedMessage ?: "${provider.label} connection reset.", apiKey)
+            Result.failure(ProviderHttpException(0, masked, endpoint))
+        } catch (e: Exception) {
+            Log.e(TAG, "${provider.label} REST call failed", e)
+            val masked = ApiKeyVault.maskKeyInText(e.localizedMessage ?: "${provider.label} connection failed.", apiKey)
+            Result.failure(ProviderHttpException(0, masked, endpoint))
+        }
+    }
+
+    private suspend fun callAnthropicRest(
+        apiKey: String,
+        modelId: String,
+        baseUrl: String,
+        systemPromptText: String,
+        userPrompt: String,
+        fallbackScreenshot: Bitmap?,
+        timeoutSeconds: Long
+    ): Result<Triple<String, String, String>> = withContext(Dispatchers.IO) {
+        val endpoint = if (baseUrl.endsWith("/messages")) baseUrl else "$baseUrl/messages"
+        try {
+            val contentArray = JSONArray().apply {
+                if (fallbackScreenshot != null) {
+                    put(
+                        JSONObject()
+                            .put("type", "image")
+                            .put(
+                                "source",
+                                JSONObject()
+                                    .put("type", "base64")
+                                    .put("media_type", "image/jpeg")
+                                    .put("data", bitmapToJpegBase64(fallbackScreenshot))
+                            )
+                    )
+                }
+                put(JSONObject().put("type", "text").put("text", userPrompt))
+            }
+
+            val bodyJson = JSONObject().apply {
+                put("model", modelId)
+                put("max_tokens", 900)
+                put("system", systemPromptText)
+                put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", contentArray)))
+            }
+
+            val request = Request.Builder()
+                .url(endpoint)
+                .addHeader("x-api-key", apiKey.trim())
+                .addHeader("anthropic-version", "2023-06-01")
+                .addHeader("Content-Type", "application/json")
+                .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+
+            clientFor(timeoutSeconds).newCall(request).execute().use { resp ->
+                val respStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val masked = ApiKeyVault.maskKeyInText(extractErrorMessage(respStr, resp.code), apiKey)
+                    return@withContext Result.failure(
+                        ProviderHttpException(
+                            statusCode = resp.code,
+                            message = masked,
+                            endpointUrl = endpoint,
+                            retryAfterMs = parseRetryAfterMs(resp.header("Retry-After")),
+                            isRateLimit = isRateLimitError(resp.code, masked),
+                            isBillingError = isBillingError(resp.code, masked),
+                            isInvalidKey = (resp.code == 401 || resp.code == 403)
+                        )
+                    )
+                }
+                val text = JSONObject(respStr)
+                    .optJSONArray("content")
+                    ?.optJSONObject(0)
+                    ?.optString("text")
+                    .orEmpty()
+                if (text.isBlank()) {
+                    return@withContext Result.failure(IllegalStateException("Anthropic returned empty response."))
+                }
+                val logBody = JSONObject().put("model", modelId).put("endpoint", endpoint).put("prompt", userPrompt).toString()
+                Result.success(Triple(logBody, text, "Anthropic ($modelId)"))
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            evictConnections()
+            val masked = ApiKeyVault.maskKeyInText(e.localizedMessage ?: "Anthropic connection reset.", apiKey)
+            Result.failure(ProviderHttpException(0, masked, endpoint))
+        } catch (e: Exception) {
+            Log.e(TAG, "Anthropic REST call failed", e)
+            val masked = ApiKeyVault.maskKeyInText(e.localizedMessage ?: "Anthropic connection failed.", apiKey)
+            Result.failure(ProviderHttpException(0, masked, endpoint))
+        }
+    }
+
+    private suspend fun planWithFirebaseAiLogic(
+        userPrompt: String,
+        fallbackScreenshot: Bitmap?,
+        timeoutSeconds: Long
+    ): Result<PlannerCallTrace> {
+        return try {
+            val response = withTimeout(timeoutSeconds * 1000L) {
+                if (fallbackScreenshot != null) {
+                    firebaseModel.generateContent(
+                        content {
+                            image(fallbackScreenshot)
+                            text("$userPrompt\nNote: Accessibility tree & ML Kit OCR were empty, so a downscaled screenshot is attached.")
+                        }
+                    )
+                } else {
+                    firebaseModel.generateContent(userPrompt)
+                }
+            }
+            val jsonText = response.text
+            if (jsonText.isNullOrBlank()) {
+                return Result.failure(IllegalStateException("Firebase AI returned an empty response."))
+            }
+            val plan = parseAndValidatePlanJson(jsonText, "Firebase AI (gemini-3.5-flash-lite)")
+            Result.success(
+                PlannerCallTrace(
+                    plan = plan,
+                    sentPromptJson = userPrompt,
+                    rawReceivedJson = jsonText,
+                    usedModelId = "gemini-3.5-flash-lite"
+                )
+            )
+        } catch (e: TimeoutCancellationException) {
+            Result.failure(IllegalStateException("Timed out waiting for Firebase AI (${timeoutSeconds}s)."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Firebase AI failed", e)
+            val msg = e.localizedMessage ?: "Firebase AI failed."
+            val friendly = if (msg.contains("403") || msg.contains("App Check", ignoreCase = true)) {
+                "No free/allowed API key available (App Check rejected sideloaded APK). Add a key in API Corner."
+            } else {
+                msg
+            }
+            Result.failure(IllegalStateException(friendly))
+        }
+    }
+
+    private suspend fun <T> withRetry(
+        maxAttempts: Int = 2,
+        block: suspend () -> Result<T>
+    ): Result<T> {
+        var backoffMs = 800L
+        var lastResult: Result<T>? = null
+        for (attempt in 1..maxAttempts) {
+            val res = try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            if (res.isSuccess) return res
+            lastResult = res
+            val err = res.exceptionOrNull()
+            val code = (err as? ProviderHttpException)?.statusCode
+            val isBill = (err as? ProviderHttpException)?.isBillingError == true
+            val isInvalid = (err as? ProviderHttpException)?.isInvalidKey == true
+            val retryable = !isBill && !isInvalid && (code == null || code == 0 || code in 500..599)
+            if (!retryable || attempt == maxAttempts) {
+                return res
+            }
+            delay(backoffMs)
+            backoffMs *= 2
+        }
+        return lastResult ?: Result.failure(IllegalStateException("Request failed after $maxAttempts attempts."))
+    }
+
     private fun parseModelsAndCapabilities(
         provider: AiProvider,
         body: String
@@ -539,8 +1627,6 @@ class JarvisLlmPlanner {
         obj: JSONObject
     ): ModelCapabilities {
         val l = modelId.lowercase()
-
-        // Inspect metadata fields exposed by OpenRouter / HuggingFace / GitHub / Gemini / OpenAI
         val archObj = obj.optJSONObject("architecture")
         val inputMods = archObj?.optJSONArray("input_modalities") ?: obj.optJSONArray("input_modalities")
             ?: obj.optJSONArray("modalities")
@@ -600,7 +1686,6 @@ class JarvisLlmPlanner {
             return existing + (modelId to current.copy(supportsJsonMode = false))
         }
 
-        // Tiny probe call for OpenRouter / Mistral / Cerebras / NIM / HF / GitHub / Custom
         val endpoint = if (baseUrl.endsWith("/chat/completions")) baseUrl else "$baseUrl/chat/completions"
         val bodyJson = JSONObject().apply {
             put("model", modelId)
@@ -615,7 +1700,7 @@ class JarvisLlmPlanner {
         reqBuilder.post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
 
         val supportsJson = try {
-            httpClient.newCall(reqBuilder.build()).execute().use { resp -> resp.isSuccessful }
+            clientFor(10L).newCall(reqBuilder.build()).execute().use { resp -> resp.isSuccessful }
         } catch (_: Exception) {
             false
         }
@@ -687,764 +1772,6 @@ class JarvisLlmPlanner {
             if (l.contains("vision") || l.contains("vl") || l.contains("gemini-3.5-pro")) s += 10
             s
         }
-    }
-
-    /**
-     * Free-First, Capability-Aware Multi-Key Planner:
-     * - Enforces cross-provider key prefix guard
-     * - Attaches screenshot ONLY when model supports vision
-     * - Uses light/fast model first, escalating to stronger model on low confidence/repair
-     * - Classifies 429 + Retry-After and billing/quota errors cleanly
-     */
-    suspend fun planWithMultiKeyFallback(
-        command: String,
-        screenPrompt: String,
-        installedAppsHint: String,
-        stepIndex: Int,
-        previousActionsSummary: String,
-        keysInOrder: List<ApiKeyEntry>,
-        fallbackScreenshot: Bitmap? = null,
-        preferStrongerModel: Boolean = false,
-        onKeyModelAutoUpdated: (keyId: String, models: List<String>, newModel: String, caps: Map<String, ModelCapabilities>) -> Unit = { _, _, _, _ -> },
-        onKeyCapabilitiesDetected: (keyId: String, modelId: String, caps: ModelCapabilities) -> Unit = { _, _, _ -> },
-        onKeyHttpFailure: (keyId: String, isRateLimit: Boolean, retryAfterMs: Long?, isBillingError: Boolean, error: String) -> Unit = { _, _, _, _, _ -> }
-    ): Result<PlannerCallTrace> {
-        val userPrompt = buildString {
-            appendLine("User command: $command")
-            appendLine("Execution step: ${stepIndex + 1}")
-            if (previousActionsSummary.isNotBlank()) {
-                appendLine("Completed so far: $previousActionsSummary")
-            }
-            if (installedAppsHint.isNotBlank()) {
-                appendLine("Installed apps: $installedAppsHint")
-            }
-            appendLine()
-            append(screenPrompt)
-        }
-
-        if (keysInOrder.isEmpty()) {
-            return planWithFirebaseAiLogic(userPrompt, fallbackScreenshot)
-        }
-
-        val errors = mutableListOf<String>()
-        for (entry in keysInOrder) {
-            val res = executeForSingleKeyWithModelAutoHeal(
-                entry = entry,
-                userPrompt = userPrompt,
-                fallbackScreenshot = fallbackScreenshot,
-                preferStrongerModel = preferStrongerModel,
-                onKeyModelAutoUpdated = onKeyModelAutoUpdated,
-                onKeyCapabilitiesDetected = onKeyCapabilitiesDetected
-            )
-            if (res.isSuccess) {
-                return res
-            }
-            val err = res.exceptionOrNull()
-            val httpEx = err as? ProviderHttpException
-            val errMsg = ApiKeyVault.maskKeyInText(
-                err?.localizedMessage ?: err?.message ?: "Unknown API error",
-                entry.apiKey
-            )
-            val isRate = httpEx?.isRateLimit == true || isRateLimitError(httpEx?.statusCode ?: 0, errMsg)
-            val isBill = httpEx?.isBillingError == true || isBillingError(httpEx?.statusCode ?: 0, errMsg)
-            errors.add("${entry.label} (${entry.provider.label} • ${entry.tier.label}): $errMsg")
-            onKeyHttpFailure(entry.id, isRate, httpEx?.retryAfterMs, isBill, errMsg)
-        }
-
-        return Result.failure(
-            IllegalStateException(errors.joinToString("\n• ", prefix = "All candidate API keys failed:\n• "))
-        )
-    }
-
-    private suspend fun executeForSingleKeyWithModelAutoHeal(
-        entry: ApiKeyEntry,
-        userPrompt: String,
-        fallbackScreenshot: Bitmap?,
-        preferStrongerModel: Boolean,
-        onKeyModelAutoUpdated: (keyId: String, models: List<String>, newModel: String, caps: Map<String, ModelCapabilities>) -> Unit,
-        onKeyCapabilitiesDetected: (keyId: String, modelId: String, caps: ModelCapabilities) -> Unit
-    ): Result<PlannerCallTrace> {
-        val resolvedProvider = resolveProvider(entry.provider, entry.apiKey, entry.customBaseUrl)
-        if (resolvedProvider == AiProvider.AUTO) {
-            return Result.failure(IllegalStateException("Provider could not be resolved for ${entry.label}."))
-        }
-
-        val conflict = ApiKeyVault.detectConflictingPrefixProvider(entry.apiKey, resolvedProvider)
-        if (conflict != null) {
-            return Result.failure(
-                IllegalStateException("Guard blocked: key prefix matches ${conflict.label}, not ${resolvedProvider.label}.")
-            )
-        }
-
-        val baseUrl = resolveBaseUrl(resolvedProvider, entry.customBaseUrl)
-        var candidateModels = entry.availableModels.toMutableList()
-        var cachedCaps = entry.modelCapabilities.toMutableMap()
-
-        var baseSelectedModel: String = entry.selectedModel.trim().takeUnless {
-            it.isEmpty() || it.contains("gemini-2.", true) || it.contains("gemini-1.", true) || it.contains("gemini-3.8", true)
-        } ?: run {
-            val fetched = fetchAvailableModelsDetailed(
-                provider = resolvedProvider,
-                apiKey = entry.apiKey,
-                customBaseUrl = baseUrl,
-                authStyle = entry.authStyle
-            ).getOrNull()
-            if (fetched != null && fetched.models.isNotEmpty()) {
-                candidateModels = fetched.models.toMutableList()
-                cachedCaps.putAll(fetched.capabilities)
-                onKeyModelAutoUpdated(entry.id, candidateModels, fetched.fastModel, cachedCaps)
-                fetched.fastModel
-            } else {
-                resolvedProvider.defaultModel
-            }
-        }
-
-        if (baseSelectedModel.isBlank()) {
-            return Result.failure(IllegalStateException("No available models returned for ${entry.label}."))
-        }
-
-        // Light-first routing: escalate to stronger model ONLY if preferStrongerModel == true
-        var activeModel = if (preferStrongerModel) {
-            pickStrongerModel(resolvedProvider, candidateModels, baseSelectedModel) ?: baseSelectedModel
-        } else {
-            baseSelectedModel
-        }
-
-        val triedModels = linkedSetOf<String>()
-        while (true) {
-            triedModels.add(activeModel)
-            val caps = cachedCaps[activeModel] ?: inferCapabilitiesFromMetadata(
-                resolvedProvider,
-                activeModel,
-                JSONObject()
-            ).also {
-                cachedCaps[activeModel] = it
-                onKeyCapabilitiesDetected(entry.id, activeModel, it)
-            }
-
-            // Part 3 Rule: Use vision ONLY on models that support it!
-            val screenshotForCall = if (caps.supportsVision) fallbackScreenshot else null
-
-            val attemptResult = callWithJsonRepairRetry(
-                provider = resolvedProvider,
-                apiKey = entry.apiKey,
-                modelId = activeModel,
-                baseUrl = baseUrl,
-                authStyle = entry.authStyle,
-                caps = caps,
-                userPrompt = userPrompt,
-                fallbackScreenshot = screenshotForCall,
-                keyId = entry.id
-            )
-
-            if (attemptResult.isSuccess) {
-                val trace = attemptResult.getOrThrow()
-                return Result.success(
-                    trace.copy(
-                        usedModelId = activeModel,
-                        updatedModelId = if (!preferStrongerModel && activeModel != entry.selectedModel) activeModel else null,
-                        detectedCapabilities = caps
-                    )
-                )
-            }
-
-            val err = attemptResult.exceptionOrNull()
-            val statusCode = (err as? ProviderHttpException)?.statusCode
-            val msg = err?.message.orEmpty()
-
-            // If a provider rejected JSON response_format with HTTP 400, disable supportsJsonMode & retry once
-            if (statusCode == 400 && caps.supportsJsonMode &&
-                (msg.contains("response_format", true) || msg.contains("json_object", true) || msg.contains("responseMimeType", true))
-            ) {
-                val updatedCaps = caps.copy(supportsJsonMode = false)
-                cachedCaps[activeModel] = updatedCaps
-                onKeyCapabilitiesDetected(entry.id, activeModel, updatedCaps)
-                val retryNoJsonMode = callWithJsonRepairRetry(
-                    provider = resolvedProvider,
-                    apiKey = entry.apiKey,
-                    modelId = activeModel,
-                    baseUrl = baseUrl,
-                    authStyle = entry.authStyle,
-                    caps = updatedCaps,
-                    userPrompt = userPrompt,
-                    fallbackScreenshot = screenshotForCall,
-                    keyId = entry.id
-                )
-                if (retryNoJsonMode.isSuccess) return retryNoJsonMode
-            }
-
-            val isModelUnavailable = statusCode == 404 ||
-                msg.contains("no longer available", true) ||
-                msg.contains("deprecated", true) ||
-                msg.contains("model_not_found", true) ||
-                msg.contains("does not exist", true) ||
-                msg.contains("not supported for", true)
-
-            if (!isModelUnavailable) {
-                return attemptResult
-            }
-
-            if (candidateModels.none { it !in triedModels }) {
-                val refreshed = fetchAvailableModelsDetailed(
-                    provider = resolvedProvider,
-                    apiKey = entry.apiKey,
-                    customBaseUrl = baseUrl,
-                    authStyle = entry.authStyle
-                ).getOrNull()
-                if (refreshed != null) {
-                    refreshed.models.forEach { if (it !in candidateModels) candidateModels.add(it) }
-                    cachedCaps.putAll(refreshed.capabilities)
-                }
-            }
-
-            val nextModel = candidateModels.firstOrNull { it !in triedModels }
-                ?: return attemptResult
-
-            Log.w(TAG, "Model $activeModel unavailable ($msg). Auto-switching to $nextModel")
-            onKeyModelAutoUpdated(entry.id, candidateModels.toList(), nextModel, cachedCaps)
-            activeModel = nextModel
-        }
-    }
-
-    private suspend fun callWithJsonRepairRetry(
-        provider: AiProvider,
-        apiKey: String,
-        modelId: String,
-        baseUrl: String,
-        authStyle: AuthStyle,
-        caps: ModelCapabilities,
-        userPrompt: String,
-        fallbackScreenshot: Bitmap?,
-        keyId: String
-    ): Result<PlannerCallTrace> {
-        val rawCallResult = callProviderWithRetry(
-            provider = provider,
-            apiKey = apiKey,
-            modelId = modelId,
-            baseUrl = baseUrl,
-            authStyle = authStyle,
-            caps = caps,
-            userPrompt = userPrompt,
-            fallbackScreenshot = fallbackScreenshot
-        )
-        if (rawCallResult.isFailure) {
-            return Result.failure(rawCallResult.exceptionOrNull() ?: IllegalStateException("Provider call failed"))
-        }
-
-        val (sentJson, rawText, engineLabel) = rawCallResult.getOrThrow()
-        val parsed = runCatching {
-            parseAndValidatePlanJson(rawText, engineLabel)
-        }
-        if (parsed.isSuccess) {
-            return Result.success(
-                PlannerCallTrace(
-                    plan = parsed.getOrThrow(),
-                    sentPromptJson = sentJson,
-                    rawReceivedJson = rawText,
-                    keyEntryIdUsed = keyId,
-                    usedModelId = modelId
-                )
-            )
-        }
-
-        val parseError = parsed.exceptionOrNull()?.localizedMessage ?: "Invalid JSON structure"
-        val repairPrompt = """
-            Your previous response could not be parsed as valid Jarvis action JSON ($parseError).
-            Previous response:
-            $rawText
-
-            Fix it and output ONLY a valid JSON object matching:
-            {"actions":[{"action":"click|type|scroll|back|home|open_app|wait","target":"...","text":"..."}],"reply":"short reply","done":true}
-        """.trimIndent()
-
-        val repairResult = callProviderWithRetry(
-            provider = provider,
-            apiKey = apiKey,
-            modelId = modelId,
-            baseUrl = baseUrl,
-            authStyle = authStyle,
-            caps = caps,
-            userPrompt = repairPrompt,
-            fallbackScreenshot = null
-        )
-        if (repairResult.isFailure) {
-            return Result.failure(
-                IllegalStateException("Malformed JSON ($parseError), and repair call failed: ${repairResult.exceptionOrNull()?.localizedMessage}")
-            )
-        }
-
-        val (repairSent, repairedRaw, repairEngine) = repairResult.getOrThrow()
-        return runCatching {
-            val repairedPlan = parseAndValidatePlanJson(repairedRaw, repairEngine)
-            PlannerCallTrace(
-                plan = repairedPlan,
-                sentPromptJson = "$sentJson\n\n--- JSON REPAIR ---\n$repairSent",
-                rawReceivedJson = repairedRaw,
-                keyEntryIdUsed = keyId,
-                usedModelId = modelId
-            )
-        }
-    }
-
-    private suspend fun callProviderWithRetry(
-        provider: AiProvider,
-        apiKey: String,
-        modelId: String,
-        baseUrl: String,
-        authStyle: AuthStyle,
-        caps: ModelCapabilities,
-        userPrompt: String,
-        fallbackScreenshot: Bitmap?
-    ): Result<Triple<String, String, String>> {
-        return withRetry(maxAttempts = 3) {
-            withTimeout(CALL_TIMEOUT_SECONDS * 1000L) {
-                when {
-                    provider == AiProvider.GEMINI || (provider == AiProvider.CUSTOM && baseUrl.contains("generativelanguage.googleapis.com", true)) ->
-                        callGeminiInteractionsWithGenerateFallback(
-                            apiKey = apiKey,
-                            modelId = modelId,
-                            baseUrl = baseUrl,
-                            authStyle = authStyle,
-                            userPrompt = userPrompt,
-                            fallbackScreenshot = fallbackScreenshot
-                        )
-
-                    provider == AiProvider.ANTHROPIC ->
-                        callAnthropicRest(
-                            apiKey = apiKey,
-                            modelId = modelId,
-                            baseUrl = baseUrl,
-                            userPrompt = userPrompt,
-                            fallbackScreenshot = fallbackScreenshot
-                        )
-
-                    else ->
-                        callOpenAiCompatibleRest(
-                            provider = provider,
-                            apiKey = apiKey,
-                            modelId = modelId,
-                            baseUrl = baseUrl,
-                            authStyle = authStyle,
-                            useJsonMode = caps.supportsJsonMode,
-                            userPrompt = userPrompt,
-                            fallbackScreenshot = fallbackScreenshot
-                        )
-                }
-            }
-        }
-    }
-
-    private suspend fun callGeminiInteractionsWithGenerateFallback(
-        apiKey: String,
-        modelId: String,
-        baseUrl: String,
-        authStyle: AuthStyle,
-        userPrompt: String,
-        fallbackScreenshot: Bitmap?
-    ): Result<Triple<String, String, String>> = withContext(Dispatchers.IO) {
-        if (fallbackScreenshot == null) {
-            val interRes = tryGeminiInteractionsApi(apiKey, modelId, baseUrl, authStyle, userPrompt)
-            if (interRes.isSuccess) return@withContext interRes
-            val ex = interRes.exceptionOrNull()
-            Log.d(TAG, "Interactions API fell back to generateContent: ${ex?.message}")
-        }
-        callGeminiGenerateContentRest(apiKey, modelId, baseUrl, authStyle, userPrompt, fallbackScreenshot)
-    }
-
-    private fun tryGeminiInteractionsApi(
-        apiKey: String,
-        modelId: String,
-        baseUrl: String,
-        authStyle: AuthStyle,
-        userPrompt: String
-    ): Result<Triple<String, String, String>> {
-        val endpoint = "$baseUrl/interactions"
-        val bodyJson = JSONObject().apply {
-            put("model", modelId)
-            put("system_instruction", systemPrompt)
-            put("input", userPrompt)
-            put("generation_config", JSONObject().put("temperature", 0.2))
-        }
-        val bodyStr = bodyJson.toString()
-        val reqBuilder = Request.Builder()
-            .url(endpoint)
-            .addHeader("Content-Type", "application/json")
-        applyAuthHeaders(reqBuilder, AiProvider.GEMINI, authStyle, apiKey)
-        reqBuilder.post(bodyStr.toRequestBody("application/json; charset=utf-8".toMediaType()))
-
-        return try {
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                val respStr = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    val masked = ApiKeyVault.maskKeyInText(extractErrorMessage(respStr, resp.code), apiKey)
-                    return Result.failure(
-                        ProviderHttpException(
-                            statusCode = resp.code,
-                            message = masked,
-                            endpointUrl = endpoint,
-                            retryAfterMs = parseRetryAfterMs(resp.header("Retry-After")),
-                            isRateLimit = isRateLimitError(resp.code, masked),
-                            isBillingError = isBillingError(resp.code, masked)
-                        )
-                    )
-                }
-                val text = extractTextFromInteractionsResponse(respStr)
-                if (text.isBlank()) {
-                    return Result.failure(IllegalStateException("Gemini Interactions returned empty text."))
-                }
-                Result.success(Triple(bodyStr, text, "Gemini Interactions ($modelId)"))
-            }
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
-
-    private fun extractTextFromInteractionsResponse(respStr: String): String {
-        val root = JSONObject(respStr)
-        root.optJSONArray("outputs")?.let { outputs ->
-            for (i in outputs.length() - 1 downTo 0) {
-                val item = outputs.optJSONObject(i) ?: continue
-                val t = item.optString("text", "")
-                if (t.isNotBlank()) return t
-            }
-        }
-        root.optJSONArray("steps")?.let { steps ->
-            for (i in steps.length() - 1 downTo 0) {
-                val step = steps.optJSONObject(i) ?: continue
-                val content = step.optJSONArray("content") ?: continue
-                for (j in 0 until content.length()) {
-                    val c = content.optJSONObject(j) ?: continue
-                    val t = c.optString("text", "")
-                    if (t.isNotBlank()) return t
-                }
-            }
-        }
-        return ""
-    }
-
-    private suspend fun callGeminiGenerateContentRest(
-        apiKey: String,
-        modelId: String,
-        baseUrl: String,
-        authStyle: AuthStyle,
-        userPrompt: String,
-        fallbackScreenshot: Bitmap?
-    ): Result<Triple<String, String, String>> = withContext(Dispatchers.IO) {
-        val endpoint = "$baseUrl/models/$modelId:generateContent"
-        try {
-            val partsArray = JSONArray().apply {
-                put(JSONObject().put("text", userPrompt))
-                if (fallbackScreenshot != null) {
-                    put(
-                        JSONObject().put(
-                            "inline_data",
-                            JSONObject()
-                                .put("mime_type", "image/jpeg")
-                                .put("data", bitmapToJpegBase64(fallbackScreenshot))
-                        )
-                    )
-                }
-            }
-
-            val bodyJson = JSONObject().apply {
-                put(
-                    "system_instruction",
-                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
-                )
-                put(
-                    "contents",
-                    JSONArray().put(JSONObject().put("role", "user").put("parts", partsArray))
-                )
-                put(
-                    "generationConfig",
-                    JSONObject()
-                        .put("temperature", 0.2)
-                        .put("responseMimeType", "application/json")
-                )
-            }
-            val sanitizedLogJson = JSONObject(bodyJson.toString()).apply {
-                if (fallbackScreenshot != null) put("screenshot_attached", true)
-            }.toString()
-
-            val reqBuilder = Request.Builder()
-                .url(endpoint)
-                .addHeader("Content-Type", "application/json")
-            applyAuthHeaders(reqBuilder, AiProvider.GEMINI, authStyle, apiKey)
-            reqBuilder.post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                val respStr = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    val masked = ApiKeyVault.maskKeyInText(extractErrorMessage(respStr, resp.code), apiKey)
-                    return@withContext Result.failure(
-                        ProviderHttpException(
-                            statusCode = resp.code,
-                            message = masked,
-                            endpointUrl = endpoint,
-                            retryAfterMs = parseRetryAfterMs(resp.header("Retry-After")),
-                            isRateLimit = isRateLimitError(resp.code, masked),
-                            isBillingError = isBillingError(resp.code, masked)
-                        )
-                    )
-                }
-                val text = JSONObject(respStr)
-                    .optJSONArray("candidates")
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("content")
-                    ?.optJSONArray("parts")
-                    ?.optJSONObject(0)
-                    ?.optString("text")
-                    .orEmpty()
-                if (text.isBlank()) {
-                    return@withContext Result.failure(IllegalStateException("Gemini generateContent returned empty response."))
-                }
-                Result.success(Triple(sanitizedLogJson, text, "Gemini ($modelId)"))
-            }
-        } catch (e: TimeoutCancellationException) {
-            Result.failure(IllegalStateException("Gemini API request timed out after 120s."))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Gemini REST call failed", e)
-            val masked = ApiKeyVault.maskKeyInText(e.localizedMessage ?: "Gemini network call failed.", apiKey)
-            Result.failure(ProviderHttpException(0, masked, endpoint))
-        }
-    }
-
-    private suspend fun callOpenAiCompatibleRest(
-        provider: AiProvider,
-        apiKey: String,
-        modelId: String,
-        baseUrl: String,
-        authStyle: AuthStyle,
-        useJsonMode: Boolean,
-        userPrompt: String,
-        fallbackScreenshot: Bitmap?
-    ): Result<Triple<String, String, String>> = withContext(Dispatchers.IO) {
-        val endpoint = if (baseUrl.endsWith("/chat/completions")) baseUrl else "$baseUrl/chat/completions"
-        try {
-            val userContent: Any = if (fallbackScreenshot != null) {
-                val b64 = bitmapToJpegBase64(fallbackScreenshot)
-                JSONArray()
-                    .put(JSONObject().put("type", "text").put("text", userPrompt))
-                    .put(
-                        JSONObject()
-                            .put("type", "image_url")
-                            .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$b64"))
-                    )
-            } else {
-                userPrompt
-            }
-
-            val messages = JSONArray()
-                .put(JSONObject().put("role", "system").put("content", systemPrompt))
-                .put(JSONObject().put("role", "user").put("content", userContent))
-
-            val bodyJson = JSONObject().apply {
-                put("model", modelId)
-                put("messages", messages)
-                put("temperature", 0.2)
-                if (useJsonMode) {
-                    put("response_format", JSONObject().put("type", "json_object"))
-                }
-            }
-
-            val reqBuilder = Request.Builder()
-                .url(endpoint)
-                .addHeader("Content-Type", "application/json")
-            applyAuthHeaders(reqBuilder, provider, authStyle, apiKey)
-            reqBuilder.post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                val respStr = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    val masked = ApiKeyVault.maskKeyInText(extractErrorMessage(respStr, resp.code), apiKey)
-                    return@withContext Result.failure(
-                        ProviderHttpException(
-                            statusCode = resp.code,
-                            message = masked,
-                            endpointUrl = endpoint,
-                            retryAfterMs = parseRetryAfterMs(resp.header("Retry-After")),
-                            isRateLimit = isRateLimitError(resp.code, masked),
-                            isBillingError = isBillingError(resp.code, masked)
-                        )
-                    )
-                }
-                val text = JSONObject(respStr)
-                    .optJSONArray("choices")
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("message")
-                    ?.optString("content")
-                    .orEmpty()
-                if (text.isBlank()) {
-                    return@withContext Result.failure(IllegalStateException("${provider.label} returned empty response."))
-                }
-                val logBody = JSONObject().put("model", modelId).put("endpoint", endpoint).put("prompt", userPrompt).toString()
-                Result.success(Triple(logBody, text, "${provider.label} ($modelId)"))
-            }
-        } catch (e: TimeoutCancellationException) {
-            Result.failure(IllegalStateException("${provider.label} request timed out after 120s."))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "${provider.label} REST call failed", e)
-            val masked = ApiKeyVault.maskKeyInText(e.localizedMessage ?: "${provider.label} connection failed.", apiKey)
-            Result.failure(ProviderHttpException(0, masked, endpoint))
-        }
-    }
-
-    private suspend fun callAnthropicRest(
-        apiKey: String,
-        modelId: String,
-        baseUrl: String,
-        userPrompt: String,
-        fallbackScreenshot: Bitmap?
-    ): Result<Triple<String, String, String>> = withContext(Dispatchers.IO) {
-        val endpoint = if (baseUrl.endsWith("/messages")) baseUrl else "$baseUrl/messages"
-        try {
-            val contentArray = JSONArray().apply {
-                if (fallbackScreenshot != null) {
-                    put(
-                        JSONObject()
-                            .put("type", "image")
-                            .put(
-                                "source",
-                                JSONObject()
-                                    .put("type", "base64")
-                                    .put("media_type", "image/jpeg")
-                                    .put("data", bitmapToJpegBase64(fallbackScreenshot))
-                            )
-                    )
-                }
-                put(JSONObject().put("type", "text").put("text", userPrompt))
-            }
-
-            val bodyJson = JSONObject().apply {
-                put("model", modelId)
-                put("max_tokens", 900)
-                put("system", systemPrompt)
-                put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", contentArray)))
-            }
-
-            val request = Request.Builder()
-                .url(endpoint)
-                .addHeader("x-api-key", apiKey.trim())
-                .addHeader("anthropic-version", "2023-06-01")
-                .addHeader("Content-Type", "application/json")
-                .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-                .build()
-
-            httpClient.newCall(request).execute().use { resp ->
-                val respStr = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    val masked = ApiKeyVault.maskKeyInText(extractErrorMessage(respStr, resp.code), apiKey)
-                    return@withContext Result.failure(
-                        ProviderHttpException(
-                            statusCode = resp.code,
-                            message = masked,
-                            endpointUrl = endpoint,
-                            retryAfterMs = parseRetryAfterMs(resp.header("Retry-After")),
-                            isRateLimit = isRateLimitError(resp.code, masked),
-                            isBillingError = isBillingError(resp.code, masked)
-                        )
-                    )
-                }
-                val text = JSONObject(respStr)
-                    .optJSONArray("content")
-                    ?.optJSONObject(0)
-                    ?.optString("text")
-                    .orEmpty()
-                if (text.isBlank()) {
-                    return@withContext Result.failure(IllegalStateException("Anthropic returned empty response."))
-                }
-                val logBody = JSONObject().put("model", modelId).put("endpoint", endpoint).put("prompt", userPrompt).toString()
-                Result.success(Triple(logBody, text, "Anthropic ($modelId)"))
-            }
-        } catch (e: TimeoutCancellationException) {
-            Result.failure(IllegalStateException("Anthropic request timed out after 120s."))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Anthropic REST call failed", e)
-            val masked = ApiKeyVault.maskKeyInText(e.localizedMessage ?: "Anthropic connection failed.", apiKey)
-            Result.failure(ProviderHttpException(0, masked, endpoint))
-        }
-    }
-
-    private suspend fun planWithFirebaseAiLogic(
-        userPrompt: String,
-        fallbackScreenshot: Bitmap?
-    ): Result<PlannerCallTrace> {
-        return try {
-            val response = withTimeout(CALL_TIMEOUT_SECONDS * 1000L) {
-                if (fallbackScreenshot != null) {
-                    firebaseModel.generateContent(
-                        content {
-                            image(fallbackScreenshot)
-                            text("$userPrompt\nNote: Accessibility tree & ML Kit OCR were empty, so a downscaled screenshot is attached.")
-                        }
-                    )
-                } else {
-                    firebaseModel.generateContent(userPrompt)
-                }
-            }
-            val jsonText = response.text
-            if (jsonText.isNullOrBlank()) {
-                return Result.failure(IllegalStateException("Firebase AI returned an empty response."))
-            }
-            val plan = parseAndValidatePlanJson(jsonText, "Firebase AI (gemini-3.5-flash-lite)")
-            Result.success(
-                PlannerCallTrace(
-                    plan = plan,
-                    sentPromptJson = userPrompt,
-                    rawReceivedJson = jsonText
-                )
-            )
-        } catch (e: TimeoutCancellationException) {
-            Result.failure(IllegalStateException("Timed out waiting for AI response (120s)."))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Firebase AI failed", e)
-            val msg = e.localizedMessage ?: "Firebase AI failed."
-            val friendly = if (msg.contains("403") || msg.contains("App Check", ignoreCase = true)) {
-                "No free/allowed API key available (and App Check rejected sideloaded APK: $msg). Add a key in API Corner."
-            } else {
-                msg
-            }
-            Result.failure(IllegalStateException(friendly))
-        }
-    }
-
-    private suspend fun <T> withRetry(
-        maxAttempts: Int = 3,
-        block: suspend () -> Result<T>
-    ): Result<T> {
-        var backoffMs = 1000L
-        var lastResult: Result<T>? = null
-        for (attempt in 1..maxAttempts) {
-            val res = try {
-                block()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Result.failure(e)
-            }
-            if (res.isSuccess) return res
-            lastResult = res
-            val err = res.exceptionOrNull()
-            val code = (err as? ProviderHttpException)?.statusCode
-            val isBill = (err as? ProviderHttpException)?.isBillingError == true
-            // Do not blindly retry 401/403/404 or billing failures; retry transient network & 5xx.
-            // On 429, let Free-First router immediately put key on cooldown & fail over to next key instead of waiting!
-            val retryable = !isBill && (code == null || code == 0 || code in 500..599)
-            if (!retryable || attempt == maxAttempts) {
-                return res
-            }
-            delay(backoffMs)
-            backoffMs *= 2
-        }
-        return lastResult ?: Result.failure(IllegalStateException("Request failed after $maxAttempts attempts."))
     }
 
     private fun applyAuthHeaders(
@@ -1539,8 +1866,7 @@ class JarvisLlmPlanner {
         if (!root.has("actions") && !root.has("reply")) {
             throw IllegalArgumentException("JSON object is missing both 'actions' and 'reply' fields.")
         }
-        val actionsJson = root.optJSONArray("actions")
-            ?: throw IllegalArgumentException("Missing 'actions' array in JSON.")
+        val actionsJson = root.optJSONArray("actions") ?: JSONArray()
         val actions = buildList {
             for (i in 0 until actionsJson.length()) {
                 val obj = actionsJson.optJSONObject(i)
@@ -1553,19 +1879,25 @@ class JarvisLlmPlanner {
                     JarvisPlannedAction(
                         action = JarvisActionType.fromWire(actionStr),
                         target = obj.optString("target", ""),
-                        text = obj.optString("text", "")
+                        text = obj.optString("text", ""),
+                        expectedResult = obj.optString("expectedResult", ""),
+                        fallback = obj.optString("fallback", "")
                     )
                 )
             }
         }
-        val reply = root.optString("reply", "").ifBlank { "Done boss." }
+        val clarify = root.optString("clarify", "").trim()
+        val reply = root.optString("reply", "").ifBlank {
+            if (clarify.isNotBlank()) clarify else "Done boss."
+        }
         val done = root.optBoolean("done", true)
         return JarvisLlmPlan(
             actions = actions,
             spokenReply = reply,
             done = done,
             rawJson = jsonClean,
-            sourceEngine = sourceEngine
+            sourceEngine = sourceEngine,
+            clarifyingQuestion = clarify
         )
     }
 }

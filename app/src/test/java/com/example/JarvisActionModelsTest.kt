@@ -1,12 +1,17 @@
 package com.example
 
 import android.graphics.Rect
+import com.example.ai.BargeInCommand
+import com.example.ai.ChoiceReply
 import com.example.ai.CompactUiNode
 import com.example.ai.JarvisActionType
 import com.example.ai.JarvisLlmPlanner
 import com.example.ai.ScreenSnapshot
+import com.example.ai.TanglishNormalizer
 import com.example.data.prefs.AiProvider
+import com.example.data.prefs.ApiKeyEntry
 import com.example.data.prefs.ApiKeyVault
+import com.example.data.prefs.KeyHealthStatus
 import com.example.data.prefs.KeyTier
 import com.example.data.repo.AppPackageRepository
 import com.example.voice.WakePhraseMatcher
@@ -18,11 +23,18 @@ import org.junit.Test
 
 class JarvisActionModelsTest {
     @Test
-    fun actionTypeWireMapping_resolvesAllSupportedActions() {
+    fun actionTypeWireMapping_resolvesAllUniversalActionsWithoutAppHardcoding() {
+        assertEquals(JarvisActionType.OPEN_APP, JarvisActionType.fromWire("open_app"))
+        assertEquals(JarvisActionType.OPEN_APP, JarvisActionType.fromWire("launch_app"))
+        assertEquals(JarvisActionType.SEARCH, JarvisActionType.fromWire("search"))
+        assertEquals(JarvisActionType.TAP_TEXT, JarvisActionType.fromWire("tap_text"))
+        assertEquals(JarvisActionType.TAP_TEXT, JarvisActionType.fromWire("tap"))
         assertEquals(JarvisActionType.CLICK, JarvisActionType.fromWire("click"))
         assertEquals(JarvisActionType.LONG_CLICK, JarvisActionType.fromWire("long_click"))
         assertEquals(JarvisActionType.TYPE, JarvisActionType.fromWire("TYPE"))
         assertEquals(JarvisActionType.SCROLL, JarvisActionType.fromWire("scroll"))
+        assertEquals(JarvisActionType.SELECT_RESULT, JarvisActionType.fromWire("select_result"))
+        assertEquals(JarvisActionType.CONFIRM, JarvisActionType.fromWire("confirm"))
         assertEquals(JarvisActionType.BACK, JarvisActionType.fromWire("back"))
         assertEquals(JarvisActionType.HOME, JarvisActionType.fromWire("home"))
         assertEquals(JarvisActionType.RECENT_APPS, JarvisActionType.fromWire("recent_apps"))
@@ -31,11 +43,11 @@ class JarvisActionModelsTest {
         assertEquals(JarvisActionType.TAKE_SCREENSHOT, JarvisActionType.fromWire("take_screenshot"))
         assertEquals(JarvisActionType.LOCK_SCREEN, JarvisActionType.fromWire("lock_screen"))
         assertEquals(JarvisActionType.READ_SCREEN, JarvisActionType.fromWire("read_screen"))
-        assertEquals(JarvisActionType.OPEN_APP, JarvisActionType.fromWire("open_app"))
         assertEquals(JarvisActionType.WAIT, JarvisActionType.fromWire("wait"))
+        assertEquals(JarvisActionType.WAIT_FOR, JarvisActionType.fromWire("wait_for"))
+        assertEquals(JarvisActionType.SPEAK, JarvisActionType.fromWire("speak"))
         assertEquals(JarvisActionType.CALL, JarvisActionType.fromWire("call"))
         assertEquals(JarvisActionType.SEND_SMS, JarvisActionType.fromWire("send_sms"))
-        assertEquals(JarvisActionType.SEND_WHATSAPP, JarvisActionType.fromWire("send_whatsapp"))
         assertEquals(JarvisActionType.SEARCH_WEB, JarvisActionType.fromWire("search_web"))
         assertEquals(JarvisActionType.NAVIGATE_MAPS, JarvisActionType.fromWire("navigate_maps"))
         assertEquals(JarvisActionType.OPEN_CAMERA, JarvisActionType.fromWire("open_camera"))
@@ -50,6 +62,27 @@ class JarvisActionModelsTest {
         assertEquals(JarvisActionType.REMEMBER_NOTE, JarvisActionType.fromWire("remember_note"))
         assertEquals(JarvisActionType.RECALL_NOTES, JarvisActionType.fromWire("recall_notes"))
         assertEquals(JarvisActionType.DEVICE_STATUS, JarvisActionType.fromWire("device_status"))
+        assertFalse(JarvisActionType.isKnownWire("send_whatsapp"))
+    }
+
+    @Test
+    fun tanglishBuiltIn7TestCases_allPassAndDetectCompoundCorrectly() {
+        val outcomes = TanglishNormalizer.runBuiltInTestSuite()
+        assertEquals(7, outcomes.size)
+        outcomes.forEach { outcome ->
+            assertTrue("Expected pass for '${outcome.input}': ${outcome.detail}", outcome.passed)
+        }
+    }
+
+    @Test
+    fun tanglishBargeInConfirmationAndChoice_parsesEnglishTamilAndTanglish() {
+        assertEquals(BargeInCommand.STOP, TanglishNormalizer.parseBargeInCommand("Nillu"))
+        assertEquals(BargeInCommand.CANCEL, TanglishNormalizer.parseBargeInCommand("Vendam"))
+        assertEquals(BargeInCommand.GO_BACK, TanglishNormalizer.parseBargeInCommand("thirumbi po"))
+        assertEquals(true, TanglishNormalizer.parseConfirmation("Aama boss"))
+        assertEquals(false, TanglishNormalizer.parseConfirmation("Vendam"))
+        assertEquals(ChoiceReply.PickIndex(1), TanglishNormalizer.parseChoiceUtterance("rendu", listOf("First", "Second")))
+        assertEquals(ChoiceReply.PickLast, TanglishNormalizer.parseChoiceUtterance("kadaisi", listOf("A", "B")))
     }
 
     @Test
@@ -84,15 +117,28 @@ class JarvisActionModelsTest {
         assertEquals(AiProvider.ANTHROPIC, ApiKeyVault.matchPrefixPreset("sk-ant-api03-test"))
         assertEquals(AiProvider.OPENAI, ApiKeyVault.matchPrefixPreset("sk-proj-test123"))
 
-        // Unknown prefix (e.g. Mistral or unknown vendor) must return null, NEVER OpenAI
         assertNull(ApiKeyVault.matchPrefixPreset("mistral-unknown-key-999"))
         val planner = JarvisLlmPlanner()
         assertEquals(AiProvider.AUTO, planner.resolveProvider(AiProvider.AUTO, "unknown-vendor-key-123", ""))
 
-        // Cross-provider conflict guard prevents sending key to a wrong preset provider
         assertEquals(AiProvider.OPENROUTER, ApiKeyVault.detectConflictingPrefixProvider("sk-or-v1-abc", AiProvider.OPENAI))
         assertEquals(AiProvider.GEMINI, ApiKeyVault.detectConflictingPrefixProvider("AIzaSyTest", AiProvider.GROQ))
         assertNull(ApiKeyVault.detectConflictingPrefixProvider("gsk_test123", AiProvider.GROQ))
+    }
+
+    @Test
+    fun apiKeyHealth_reflectsInvalidBillingCooldownAndScore() {
+        val healthy = ApiKeyEntry(label = "Free", provider = AiProvider.GROQ, successCount = 9, failureCount = 1, avgLatencyMs = 800L)
+        assertEquals(KeyHealthStatus.HEALTHY, healthy.healthStatus())
+        assertTrue(healthy.healthScore() >= 85)
+
+        val invalid = healthy.copy(invalidKey = true)
+        assertEquals(KeyHealthStatus.INVALID, invalid.healthStatus())
+        assertEquals(0, invalid.healthScore())
+
+        val billing = healthy.copy(needsBilling = true)
+        assertEquals(KeyHealthStatus.NEEDS_BILLING, billing.healthStatus())
+        assertEquals(0, billing.healthScore())
     }
 
     @Test

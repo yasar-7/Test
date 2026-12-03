@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.provider.ContactsContract
 import androidx.core.content.ContextCompat
+import com.example.ai.TanglishNormalizer
 import com.example.data.local.ContactAliasDao
 import com.example.data.local.ContactAliasEntity
 import kotlinx.coroutines.Dispatchers
@@ -14,7 +15,8 @@ import kotlinx.coroutines.withContext
 data class ContactMatch(
     val displayName: String,
     val phoneNumber: String,
-    val isTrusted: Boolean = false
+    val isTrusted: Boolean = false,
+    val confidence: Float = 1.0f
 )
 
 sealed class ContactResolution {
@@ -67,39 +69,43 @@ class ContactRepository(
         val digitsOnly = cleaned.filter { it.isDigit() || it == '+' }
         if (digitsOnly.length >= 3 && cleaned.count { it.isLetter() } <= 1) {
             return@withContext ContactResolution.Exact(
-                ContactMatch(displayName = digitsOnly, phoneNumber = digitsOnly, isTrusted = false)
+                ContactMatch(displayName = digitsOnly, phoneNumber = digitsOnly, isTrusted = false, confidence = 1.0f)
             )
         }
 
-        val normQuery = cleaned.lowercase().trim()
+        val expandedQueries = TanglishNormalizer.expandFamilyAliasQuery(cleaned)
+            .map { it.lowercase().trim() }
+        val phoneticQueries = expandedQueries.map { TanglishNormalizer.phoneticKey(it) }.filter { it.length >= 3 }
 
-        // 1. Check user-defined Contact Aliases first (Dad, Amma, Boss, etc.)
+        // 1. Check user-defined Contact Aliases first (Appa/Dad, Amma/Mom, Boss, etc.)
         val savedAliases = aliasDao.getAllOnce()
-        val exactAliasMatches = savedAliases.filter { it.normalizedAlias == normQuery }
+        val exactAliasMatches = savedAliases.filter { a ->
+            expandedQueries.any { q -> a.normalizedAlias == q || a.displayName.lowercase() == q }
+        }
         if (exactAliasMatches.size == 1) {
             val a = exactAliasMatches.first()
             return@withContext ContactResolution.Exact(
-                ContactMatch(a.displayName, a.phoneNumber, a.isTrusted)
+                ContactMatch(a.displayName, a.phoneNumber, a.isTrusted, confidence = 1.0f)
             )
         } else if (exactAliasMatches.size > 1) {
             return@withContext ContactResolution.Ambiguous(
-                exactAliasMatches.map { ContactMatch(it.displayName, it.phoneNumber, it.isTrusted) }
+                exactAliasMatches.take(5).map { ContactMatch(it.displayName, it.phoneNumber, it.isTrusted, confidence = 0.8f) }
             )
         }
 
-        val partialAliasMatches = savedAliases.filter {
-            it.normalizedAlias.contains(normQuery) ||
-                normQuery.contains(it.normalizedAlias) ||
-                it.displayName.lowercase().contains(normQuery)
+        val partialAliasMatches = savedAliases.filter { a ->
+            expandedQueries.any { q ->
+                a.normalizedAlias.contains(q) || q.contains(a.normalizedAlias) || a.displayName.lowercase().contains(q)
+            }
         }
         if (partialAliasMatches.size == 1) {
             val a = partialAliasMatches.first()
             return@withContext ContactResolution.Exact(
-                ContactMatch(a.displayName, a.phoneNumber, a.isTrusted)
+                ContactMatch(a.displayName, a.phoneNumber, a.isTrusted, confidence = 0.88f)
             )
         } else if (partialAliasMatches.size > 1) {
             return@withContext ContactResolution.Ambiguous(
-                partialAliasMatches.map { ContactMatch(it.displayName, it.phoneNumber, it.isTrusted) }
+                partialAliasMatches.take(5).map { ContactMatch(it.displayName, it.phoneNumber, it.isTrusted, confidence = 0.72f) }
             )
         }
 
@@ -110,8 +116,7 @@ class ContactRepository(
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasContacts) return@withContext ContactResolution.NotFound
 
-        val exactMatches = mutableListOf<ContactMatch>()
-        val partialMatches = mutableListOf<ContactMatch>()
+        val scored = mutableListOf<ContactMatch>()
         val seenNumbers = mutableSetOf<String>()
 
         try {
@@ -135,22 +140,34 @@ class ContactRepository(
                     if (!seenNumbers.add("$name:$normNum")) continue
 
                     val lower = name.lowercase()
-                    val match = ContactMatch(displayName = name, phoneNumber = number, isTrusted = false)
-                    if (lower == normQuery) {
-                        exactMatches.add(match)
-                    } else if (lower.contains(normQuery) || normQuery.contains(lower)) {
-                        partialMatches.add(match)
+                    val phon = TanglishNormalizer.phoneticKey(lower)
+                    val score = when {
+                        expandedQueries.any { it == lower } -> 1.0f
+                        expandedQueries.any { lower.startsWith(it) } -> 0.88f
+                        expandedQueries.any { lower.contains(it) || it.contains(lower) } -> 0.76f
+                        phoneticQueries.any { phon.isNotEmpty() && (phon == it || phon.contains(it)) } -> 0.72f
+                        else -> 0f
+                    }
+                    if (score > 0f) {
+                        scored.add(
+                            ContactMatch(
+                                displayName = name,
+                                phoneNumber = number,
+                                isTrusted = false,
+                                confidence = score
+                            )
+                        )
                     }
                 }
             }
         } catch (_: Exception) {
         }
 
-        val finalPool = if (exactMatches.isNotEmpty()) exactMatches else partialMatches
+        val topPool = scored.sortedByDescending { it.confidence }.take(5)
         return@withContext when {
-            finalPool.isEmpty() -> ContactResolution.NotFound
-            finalPool.size == 1 -> ContactResolution.Exact(finalPool.first())
-            else -> ContactResolution.Ambiguous(finalPool.take(4))
+            topPool.isEmpty() -> ContactResolution.NotFound
+            topPool.size == 1 -> ContactResolution.Exact(topPool.first())
+            else -> ContactResolution.Ambiguous(topPool)
         }
     }
 }

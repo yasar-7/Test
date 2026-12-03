@@ -5,10 +5,15 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 enum class JarvisActionType(val wireName: String) {
+    OPEN_APP("open_app"),
+    SEARCH("search"),
+    TAP_TEXT("tap_text"),
     CLICK("click"),
     LONG_CLICK("long_click"),
     TYPE("type"),
     SCROLL("scroll"),
+    SELECT_RESULT("select_result"),
+    CONFIRM("confirm"),
     BACK("back"),
     HOME("home"),
     RECENT_APPS("recent_apps"),
@@ -17,11 +22,11 @@ enum class JarvisActionType(val wireName: String) {
     TAKE_SCREENSHOT("take_screenshot"),
     LOCK_SCREEN("lock_screen"),
     READ_SCREEN("read_screen"),
-    OPEN_APP("open_app"),
     WAIT("wait"),
+    WAIT_FOR("wait_for"),
+    SPEAK("speak"),
     CALL("call"),
     SEND_SMS("send_sms"),
-    SEND_WHATSAPP("send_whatsapp"),
     SEARCH_WEB("search_web"),
     NAVIGATE_MAPS("navigate_maps"),
     OPEN_CAMERA("open_camera"),
@@ -39,12 +44,19 @@ enum class JarvisActionType(val wireName: String) {
 
     companion object {
         fun fromWire(value: String): JarvisActionType {
-            return entries.firstOrNull { it.wireName.equals(value.trim(), ignoreCase = true) }
-                ?: WAIT
+            val cleaned = value.trim()
+            return when (cleaned.lowercase()) {
+                "tap" -> TAP_TEXT
+                "launch_app" -> OPEN_APP
+                "sleep" -> WAIT
+                else -> entries.firstOrNull { it.wireName.equals(cleaned, ignoreCase = true) } ?: WAIT
+            }
         }
 
         fun isKnownWire(value: String): Boolean {
-            return entries.any { it.wireName.equals(value.trim(), ignoreCase = true) }
+            val cleaned = value.trim().lowercase()
+            return cleaned == "tap" || cleaned == "launch_app" || cleaned == "sleep" ||
+                entries.any { it.wireName.equals(cleaned, ignoreCase = true) }
         }
     }
 }
@@ -52,7 +64,9 @@ enum class JarvisActionType(val wireName: String) {
 data class JarvisPlannedAction(
     val action: JarvisActionType,
     val target: String = "",
-    val text: String = ""
+    val text: String = "",
+    val expectedResult: String = "",
+    val fallback: String = ""
 )
 
 data class JarvisLlmPlan(
@@ -60,7 +74,8 @@ data class JarvisLlmPlan(
     val spokenReply: String,
     val done: Boolean,
     val rawJson: String,
-    val sourceEngine: String = "Gemini"
+    val sourceEngine: String = "Cloud LLM",
+    val clarifyingQuestion: String = ""
 )
 
 data class ActionExecutionResult(
@@ -74,6 +89,8 @@ data class TaskStepEntry(
     val engine: String,
     val summary: String,
     val succeeded: Boolean,
+    val layer: String = "",
+    val durationMs: Long = 0L,
     val timestamp: Long = System.currentTimeMillis()
 )
 
@@ -102,12 +119,94 @@ data class CompactUiNode(
     }
 }
 
+data class ScreenCandidate(
+    val rank: Int,
+    val label: String,
+    val x: Int,
+    val y: Int,
+    val bounds: Rect,
+    val confidence: Float,
+    val source: String,
+    val viewId: String? = null,
+    val nodeId: Int? = null
+)
+
+data class TargetMatchResult(
+    val action: String,
+    val x: Int,
+    val y: Int,
+    val confidence: Float,
+    val matchedNode: CompactUiNode? = null,
+    val candidates: List<ScreenCandidate> = emptyList(),
+    val layerUsed: String = "a11y_tree"
+)
+
+data class AnalyserBoxPreview(
+    val rank: Int?,
+    val label: String,
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int,
+    val source: String,
+    val isChosen: Boolean,
+    val clickable: Boolean,
+    val editable: Boolean
+)
+
+data class LiveAnalysisTelemetry(
+    val timestampMs: Long = System.currentTimeMillis(),
+    val packageName: String = "",
+    val queryTarget: String = "",
+    val layerUsed: String = "none",
+    val chosenTargetLabel: String = "",
+    val chosenX: Int = 0,
+    val chosenY: Int = 0,
+    val confidence: Float = 0f,
+    val screenWidth: Int = 1080,
+    val screenHeight: Int = 2400,
+    val treeHash: String = "",
+    val cacheHit: Boolean = false,
+    val keyUsedLabel: String = "On-device",
+    val modelUsed: String = "Heuristic Matcher",
+    val analysisDurationMs: Long = 0L,
+    val analysisJson: String = "",
+    val boxes: List<AnalyserBoxPreview> = emptyList()
+)
+
+enum class DisambiguationKind {
+    CONTACT,
+    APP,
+    SCREEN_ELEMENT,
+    CLARIFY
+}
+
+data class DisambiguationOption(
+    val index: Int,
+    val label: String,
+    val detail: String = "",
+    val x: Int = 0,
+    val y: Int = 0,
+    val payload: String = ""
+)
+
+data class PendingDisambiguationState(
+    val kind: DisambiguationKind,
+    val queryText: String,
+    val prompt: String,
+    val options: List<DisambiguationOption>
+)
+
 data class ScreenSnapshot(
     val packageName: String,
     val elements: List<CompactUiNode>,
     val capturedAtMillis: Long = System.currentTimeMillis(),
     val blockedByAppAccess: Boolean = false,
-    val ocrFallbackUsed: Boolean = false
+    val ocrFallbackUsed: Boolean = false,
+    val treeHash: String = "",
+    val screenWidth: Int = 1080,
+    val screenHeight: Int = 2400,
+    val captureDurationMs: Long = 0L
 ) {
     val isTreeEmpty: Boolean get() = elements.isEmpty()
 
@@ -126,6 +225,7 @@ data class ScreenSnapshot(
                         put("type", node.classShort)
                         put("text", node.label.replace("\n", " ").take(72))
                         put("bounds", JSONArray(listOf(node.bounds.left, node.bounds.top, node.bounds.right, node.bounds.bottom)))
+                        if (!node.viewId.isNullOrBlank()) put("viewId", node.viewId)
                         if (node.clickable) put("click", true)
                         if (node.editable) put("edit", true)
                         if (node.scrollable) put("scroll", true)
@@ -138,6 +238,7 @@ data class ScreenSnapshot(
         return JSONObject().apply {
             put("pkg", packageName)
             put("layer", if (ocrFallbackUsed) "a11y+mlkit_ocr" else "a11y_tree")
+            put("hash", treeHash)
             put("count", elements.size)
             put("elements", compactElements)
         }.toString()

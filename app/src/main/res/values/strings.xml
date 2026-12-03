@@ -6,6 +6,7 @@
     <string name="notification_channel_description">Keeps Hey Jarvis wake-word listening active even when the screen is off or locked.</string>
     <string name="nav_home">Home</string>
     <string name="nav_apps">Apps</string>
+    <string name="nav_analyser">Analyser</string>
     <string name="nav_api_corner">API Corner</string>
     <string name="nav_debug_settings">Debug</string>
     <string name="wake_greeting">I hear you, boss</string>

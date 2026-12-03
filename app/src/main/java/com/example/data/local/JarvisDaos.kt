@@ -77,3 +77,15 @@ interface ContactAliasDao {
     @Query("DELETE FROM contact_aliases WHERE id = :id")
     suspend fun deleteById(id: Long)
 }
+
+@Dao
+interface ChoiceMemoryDao {
+    @Query("SELECT * FROM choice_memory WHERE queryKey = :queryKey AND scope = :scope LIMIT 1")
+    suspend fun findChoice(queryKey: String, scope: String): ChoiceMemoryEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(choice: ChoiceMemoryEntity)
+
+    @Query("DELETE FROM choice_memory")
+    suspend fun clearAll()
+}

@@ -24,10 +24,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Apps
+import androidx.compose.material.icons.outlined.DocumentScanner
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Tune
@@ -62,6 +64,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.ai.configureAppCheck
 import com.example.ui.JarvisViewModel
+import com.example.ui.screens.AnalyserScreen
 import com.example.ui.screens.ApiCornerScreen
 import com.example.ui.screens.AppsScreen
 import com.example.ui.screens.ConsoleScreen
@@ -86,6 +89,14 @@ private sealed class JarvisNavDestination(
         selectedIcon = Icons.Rounded.Home,
         unselectedIcon = Icons.Outlined.Home,
         testTag = "nav_home_tab"
+    )
+
+    data object Analyser : JarvisNavDestination(
+        route = "analyser",
+        labelRes = R.string.nav_analyser,
+        selectedIcon = Icons.Rounded.DocumentScanner,
+        unselectedIcon = Icons.Outlined.DocumentScanner,
+        testTag = "nav_analyser_tab"
     )
 
     data object Apps : JarvisNavDestination(
@@ -156,6 +167,13 @@ private fun JarvisAppRoot(
     val localLlmStatus by viewModel.localLlmStatus.collectAsStateWithLifecycle()
     val installedLocalModels by viewModel.installedLocalModels.collectAsStateWithLifecycle()
     val localLlmMessage by viewModel.localLlmMessage.collectAsStateWithLifecycle()
+    val keyTestResults by viewModel.keyTestResults.collectAsStateWithLifecycle()
+    val isTestingAllKeys by viewModel.isTestingAllKeys.collectAsStateWithLifecycle()
+    val secondOpenReport by viewModel.secondOpenReport.collectAsStateWithLifecycle()
+    val isSimulatingSecondOpen by viewModel.isSimulatingSecondOpen.collectAsStateWithLifecycle()
+    val tanglishTestOutcomes by viewModel.tanglishTestOutcomes.collectAsStateWithLifecycle()
+    val isRunningScreenTest by viewModel.isRunningScreenTest.collectAsStateWithLifecycle()
+    val isNetworkOnline by viewModel.isNetworkOnline.collectAsStateWithLifecycle()
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -214,6 +232,14 @@ private fun JarvisAppRoot(
         )
     }
 
+    val installTtsData = {
+        try {
+            context.startActivity(viewModel.buildInstallTtsDataIntent())
+        } catch (_: Exception) {
+            Toast.makeText(context, "Unable to open system TTS voice installer", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     val requestBatteryExemption = {
         try {
             context.startActivity(
@@ -248,11 +274,20 @@ private fun JarvisAppRoot(
         context.startActivity(Intent.createChooser(sendIntent, "Export Jarvis Logs"))
     }
 
+    val exportAnalyserJson: (String) -> Unit = { payload ->
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/json"
+            putExtra(Intent.EXTRA_SUBJECT, "Jarvis Screen Analysis JSON")
+            putExtra(Intent.EXTRA_TEXT, payload)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(Intent.createChooser(sendIntent, "Export Screen Analysis"))
+    }
+
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                viewModel.refreshReadiness()
-                viewModel.refreshInstalledLocalModels()
+                viewModel.onResume()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -261,6 +296,7 @@ private fun JarvisAppRoot(
 
     val destinations = listOf(
         JarvisNavDestination.Home,
+        JarvisNavDestination.Analyser,
         JarvisNavDestination.Apps,
         JarvisNavDestination.ApiCorner,
         JarvisNavDestination.DebugSettings
@@ -368,6 +404,11 @@ private fun JarvisAppRoot(
                                 onToggleWakeService = { viewModel.toggleWakeService() },
                                 onTriggerVoiceCommand = { viewModel.triggerVoiceCommand() },
                                 onStopCurrentTask = { viewModel.stopCurrentTask() },
+                                onPauseTask = { viewModel.pauseTask() },
+                                onResumeTask = { viewModel.resumeTask() },
+                                onSelectDisambiguationOption = { viewModel.selectDisambiguationChoice(it) },
+                                onCancelDisambiguation = { viewModel.cancelDisambiguation() },
+                                onInstallTtsData = installTtsData,
                                 onSubmitTextCommand = { viewModel.submitTextCommand(it) },
                                 onSelectListeningMode = { viewModel.updateListeningMode(it) },
                                 onRequestPermissions = requestAllPermissions,
@@ -376,6 +417,18 @@ private fun JarvisAppRoot(
                                 onRequestBatteryExemption = requestBatteryExemption,
                                 onDismissOnboarding = { viewModel.dismissOnboarding() },
                                 onOpenApiCorner = { navigateTo(JarvisNavDestination.ApiCorner.route) }
+                            )
+                        }
+                        composable(JarvisNavDestination.Analyser.route) {
+                            AnalyserScreen(
+                                telemetry = liveState.liveAnalysis,
+                                pendingDisambiguation = liveState.pendingDisambiguation,
+                                isRunningTest = isRunningScreenTest,
+                                accessibilityConnected = readiness.accessibilityEnabled,
+                                onRunTestOnCurrentScreen = { target -> viewModel.testScreenAnalyserNow(target) },
+                                onSelectDisambiguationOption = { viewModel.selectDisambiguationChoice(it) },
+                                onCancelDisambiguation = { viewModel.cancelDisambiguation() },
+                                onExportJson = exportAnalyserJson
                             )
                         }
                         composable(JarvisNavDestination.Apps.route) {
@@ -408,6 +461,9 @@ private fun JarvisAppRoot(
                                 localModelPresets = viewModel.localModelPresets,
                                 installedLocalModels = installedLocalModels,
                                 localLlmMessage = localLlmMessage,
+                                keyTestResults = keyTestResults,
+                                isTestingAllKeys = isTestingAllKeys,
+                                isNetworkOnline = isNetworkOnline,
                                 onSubmitKeyForDetection = { id, label, prov, key, url, auth, tier, prefModel ->
                                     viewModel.submitPastedKeyForDetection(id, label, prov, key, url, auth, tier, prefModel)
                                 },
@@ -416,6 +472,8 @@ private fun JarvisAppRoot(
                                 onTestManualEndpoint = { id, label, key, url, auth, tier, model ->
                                     viewModel.testManualEndpoint(id, label, key, url, auth, tier, model)
                                 },
+                                onTestAllKeys = { viewModel.testAllKeys() },
+                                onRaceModeChange = { viewModel.updateRaceModeEnabled(it) },
                                 onTestSavedKey = { viewModel.testSavedKey(it) },
                                 onRefreshModelsForKey = { viewModel.refreshModelsForKey(it) },
                                 onSelectActiveKey = { viewModel.selectActiveApiKey(it) },
@@ -445,6 +503,16 @@ private fun JarvisAppRoot(
                                 readiness = readiness,
                                 settings = settings,
                                 cachedAppCount = cachedApps.size,
+                                missingTtsLocale = liveState.missingTtsLocale,
+                                keyTestResults = keyTestResults,
+                                isTestingAllKeys = isTestingAllKeys,
+                                secondOpenReport = secondOpenReport,
+                                isSimulatingSecondOpen = isSimulatingSecondOpen,
+                                tanglishTestOutcomes = tanglishTestOutcomes,
+                                onTestAllKeys = { viewModel.testAllKeys() },
+                                onSimulateSecondOpen = { viewModel.simulateSecondOpen() },
+                                onRunTanglishTests = { viewModel.runTanglishTests() },
+                                onInstallTtsData = installTtsData,
                                 onCaptureScreenNow = { viewModel.captureScreenNow() },
                                 onClearHistory = { viewModel.clearHistory() },
                                 onCopyAllLogs = copyAllLogs,
@@ -459,6 +527,8 @@ private fun JarvisAppRoot(
                                 onOfflineOnlyChange = { viewModel.updateOfflineOnlyMode(it) },
                                 onConfirmSensitiveChange = { viewModel.updateConfirmSensitiveActions(it) },
                                 onSkipConfirmTrustedChange = { viewModel.updateSkipConfirmForTrusted(it) },
+                                onSkipAskStrongMatchChange = { viewModel.updateSkipAskStrongMatch(it) },
+                                onVoiceLanguageModeChange = { viewModel.updateVoiceLanguageMode(it) },
                                 onWakeSensitivityChange = { viewModel.updateWakeSensitivity(it) },
                                 onPreferOfflineSpeechChange = { viewModel.updatePreferOfflineSpeech(it) },
                                 onSpeakResponsesChange = { viewModel.updateSpeakResponses(it) },

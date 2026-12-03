@@ -25,6 +25,7 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Psychology
+import androidx.compose.material.icons.rounded.QuestionAnswer
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -70,12 +71,17 @@ fun JarvisOrb(
 ) {
     val targetColor = when (phase) {
         EnginePhase.STANDBY -> TextMuted
-        EnginePhase.WAKE_LISTENING -> ArcCyan
-        EnginePhase.GREETING -> EmeraldActive
-        EnginePhase.LISTENING_COMMAND -> SapphirePulse
-        EnginePhase.THINKING -> AmberWarning
+        EnginePhase.IDLE_WAKEWORD -> ArcCyan
+        EnginePhase.WAKE_DETECTED,
+        EnginePhase.SPEAKING_ACK,
+        EnginePhase.SPEAKING_RESULT -> EmeraldActive
+        EnginePhase.LISTENING,
+        EnginePhase.LISTENING_CHOICE,
+        EnginePhase.CONTINUOUS_LISTEN -> SapphirePulse
+        EnginePhase.NORMALIZING,
+        EnginePhase.PLANNING,
+        EnginePhase.ASKING_CHOICE -> AmberWarning
         EnginePhase.EXECUTING -> EmeraldActive
-        EnginePhase.CONFIRMING -> AmberWarning
         EnginePhase.ERROR -> CoralError
     }
     val coreColor by animateColorAsState(targetColor, animationSpec = tween(350), label = "orbColor")
@@ -114,12 +120,18 @@ fun JarvisOrb(
         label = "breathe"
     )
 
-    val centerIcon = when {
-        phase == EnginePhase.THINKING -> Icons.Rounded.Psychology
-        phase == EnginePhase.EXECUTING -> Icons.Rounded.TouchApp
-        phase == EnginePhase.LISTENING_COMMAND || phase == EnginePhase.GREETING -> Icons.Rounded.GraphicEq
-        serviceRunning -> Icons.Rounded.Mic
-        else -> Icons.Rounded.MicOff
+    val centerIcon = when (phase) {
+        EnginePhase.NORMALIZING,
+        EnginePhase.PLANNING -> Icons.Rounded.Psychology
+        EnginePhase.EXECUTING -> Icons.Rounded.TouchApp
+        EnginePhase.ASKING_CHOICE,
+        EnginePhase.LISTENING_CHOICE -> Icons.Rounded.QuestionAnswer
+        EnginePhase.WAKE_DETECTED,
+        EnginePhase.SPEAKING_ACK,
+        EnginePhase.LISTENING,
+        EnginePhase.SPEAKING_RESULT,
+        EnginePhase.CONTINUOUS_LISTEN -> Icons.Rounded.GraphicEq
+        else -> if (serviceRunning) Icons.Rounded.Mic else Icons.Rounded.MicOff
     }
 
     Box(
@@ -146,7 +158,6 @@ fun JarvisOrb(
                 1f
             }
 
-            // Ambient radial glow
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
@@ -161,7 +172,6 @@ fun JarvisOrb(
                 center = center
             )
 
-            // Outer segmented telemetry arcs
             val outerR = maxRadius * 0.86f
             val arcTopLeft = Offset(center.x - outerR, center.y - outerR)
             val arcSize = Size(outerR * 2f, outerR * 2f)
@@ -177,7 +187,6 @@ fun JarvisOrb(
                 )
             }
 
-            // Inner counter-rotating arc ring
             val innerR = maxRadius * 0.68f
             val innerTopLeft = Offset(center.x - innerR, center.y - innerR)
             val innerSize = Size(innerR * 2f, innerR * 2f)
@@ -193,7 +202,6 @@ fun JarvisOrb(
                 )
             }
 
-            // Radial audio energy ticks
             val tickCount = 24
             val baseTickR = maxRadius * 0.54f
             for (i in 0 until tickCount) {

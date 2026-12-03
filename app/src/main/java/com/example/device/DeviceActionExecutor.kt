@@ -44,7 +44,6 @@ class DeviceActionExecutor(
         JarvisActionType.OPEN_APP,
         JarvisActionType.CALL,
         JarvisActionType.SEND_SMS,
-        JarvisActionType.SEND_WHATSAPP,
         JarvisActionType.SEARCH_WEB,
         JarvisActionType.NAVIGATE_MAPS,
         JarvisActionType.OPEN_CAMERA,
@@ -76,7 +75,6 @@ class DeviceActionExecutor(
 
                 JarvisActionType.CALL -> placeCall(action, resolvedContact)
                 JarvisActionType.SEND_SMS -> sendSms(action, resolvedContact)
-                JarvisActionType.SEND_WHATSAPP -> sendWhatsApp(action, resolvedContact)
                 JarvisActionType.SEARCH_WEB -> searchWebOrYouTube(action)
                 JarvisActionType.NAVIGATE_MAPS -> navigateMaps(action)
                 JarvisActionType.OPEN_CAMERA -> openCamera(action)
@@ -170,35 +168,6 @@ class DeviceActionExecutor(
             ActionExecutionResult(action, true, "Opened SMS draft for $who")
         } catch (e: Exception) {
             ActionExecutionResult(action, false, "Could not open SMS app: ${e.localizedMessage}")
-        }
-    }
-
-    private suspend fun sendWhatsApp(
-        action: JarvisPlannedAction,
-        preResolved: ContactMatch?
-    ): ActionExecutionResult {
-        if (!appRepo.isPackageAllowed("com.whatsapp")) {
-            return ActionExecutionResult(action, false, "WhatsApp is blocked in App Access Manager.")
-        }
-        val rawTarget = action.target.trim()
-        val msg = action.text.trim()
-        val match = preResolved ?: resolveSingleOrFallback(rawTarget)
-        val digits = match?.phoneNumber.orEmpty().filter { it.isDigit() || it == '+' }.removePrefix("+")
-
-        val url = if (digits.isNotBlank()) {
-            "https://wa.me/$digits?text=${URLEncoder.encode(msg, "UTF-8")}"
-        } else {
-            "https://wa.me/?text=${URLEncoder.encode(msg, "UTF-8")}"
-        }
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        return try {
-            context.startActivity(intent)
-            val who = match?.displayName ?: rawTarget.ifBlank { "WhatsApp" }
-            ActionExecutionResult(action, true, "Opened WhatsApp message for $who")
-        } catch (e: Exception) {
-            ActionExecutionResult(action, false, "WhatsApp failed: ${e.localizedMessage}")
         }
     }
 

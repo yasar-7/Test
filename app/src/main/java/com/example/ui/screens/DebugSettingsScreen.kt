@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,18 +32,23 @@ import androidx.compose.material.icons.rounded.DoNotDisturbOn
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -70,9 +76,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.ai.KeyTestResult
 import com.example.ai.ScreenSnapshot
+import com.example.ai.SecondOpenReport
+import com.example.ai.TanglishTestOutcome
 import com.example.data.local.CommandLogEntity
 import com.example.data.prefs.JarvisSettings
+import com.example.data.prefs.VoiceLanguageMode
 import com.example.ui.SystemReadiness
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.ArcCyan
@@ -96,6 +106,16 @@ fun DebugSettingsScreen(
     readiness: SystemReadiness,
     settings: JarvisSettings,
     cachedAppCount: Int,
+    missingTtsLocale: String?,
+    keyTestResults: List<KeyTestResult>,
+    isTestingAllKeys: Boolean,
+    secondOpenReport: SecondOpenReport?,
+    isSimulatingSecondOpen: Boolean,
+    tanglishTestOutcomes: List<TanglishTestOutcome>,
+    onTestAllKeys: () -> Unit,
+    onSimulateSecondOpen: () -> Unit,
+    onRunTanglishTests: () -> Unit,
+    onInstallTtsData: () -> Unit,
     onCaptureScreenNow: () -> Unit,
     onClearHistory: () -> Unit,
     onCopyAllLogs: () -> Unit,
@@ -110,6 +130,8 @@ fun DebugSettingsScreen(
     onOfflineOnlyChange: (Boolean) -> Unit,
     onConfirmSensitiveChange: (Boolean) -> Unit,
     onSkipConfirmTrustedChange: (Boolean) -> Unit,
+    onSkipAskStrongMatchChange: (Boolean) -> Unit,
+    onVoiceLanguageModeChange: (VoiceLanguageMode) -> Unit,
     onWakeSensitivityChange: (Float) -> Unit,
     onPreferOfflineSpeechChange: (Boolean) -> Unit,
     onSpeakResponsesChange: (Boolean) -> Unit,
@@ -132,7 +154,7 @@ fun DebugSettingsScreen(
                 color = MaterialTheme.colorScheme.onBackground
             )
             Text(
-                text = "Inspect last 100 LLM prompts/trees/results, safety prompts, and onboarding permissions.",
+                text = "Diagnostics (Second-Open, All-Key Test, 7 Tanglish Tests), last 100 command logs, voice & safety controls.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = TextSecondary
             )
@@ -179,6 +201,14 @@ fun DebugSettingsScreen(
                 DebugLogsTab(
                     snapshot = snapshot,
                     commandLogs = commandLogs,
+                    keyTestResults = keyTestResults,
+                    isTestingAllKeys = isTestingAllKeys,
+                    secondOpenReport = secondOpenReport,
+                    isSimulatingSecondOpen = isSimulatingSecondOpen,
+                    tanglishTestOutcomes = tanglishTestOutcomes,
+                    onTestAllKeys = onTestAllKeys,
+                    onSimulateSecondOpen = onSimulateSecondOpen,
+                    onRunTanglishTests = onRunTanglishTests,
                     onCaptureScreenNow = onCaptureScreenNow,
                     onClearHistory = onClearHistory,
                     onCopyAllLogs = onCopyAllLogs,
@@ -189,6 +219,8 @@ fun DebugSettingsScreen(
                     readiness = readiness,
                     settings = settings,
                     cachedAppCount = cachedAppCount,
+                    missingTtsLocale = missingTtsLocale,
+                    onInstallTtsData = onInstallTtsData,
                     onRequestPermissions = onRequestPermissions,
                     onOpenAccessibilitySettings = onOpenAccessibilitySettings,
                     onOpenOverlaySettings = onOpenOverlaySettings,
@@ -199,6 +231,8 @@ fun DebugSettingsScreen(
                     onOfflineOnlyChange = onOfflineOnlyChange,
                     onConfirmSensitiveChange = onConfirmSensitiveChange,
                     onSkipConfirmTrustedChange = onSkipConfirmTrustedChange,
+                    onSkipAskStrongMatchChange = onSkipAskStrongMatchChange,
+                    onVoiceLanguageModeChange = onVoiceLanguageModeChange,
                     onWakeSensitivityChange = onWakeSensitivityChange,
                     onPreferOfflineSpeechChange = onPreferOfflineSpeechChange,
                     onSpeakResponsesChange = onSpeakResponsesChange,
@@ -214,6 +248,14 @@ fun DebugSettingsScreen(
 private fun DebugLogsTab(
     snapshot: ScreenSnapshot?,
     commandLogs: List<CommandLogEntity>,
+    keyTestResults: List<KeyTestResult>,
+    isTestingAllKeys: Boolean,
+    secondOpenReport: SecondOpenReport?,
+    isSimulatingSecondOpen: Boolean,
+    tanglishTestOutcomes: List<TanglishTestOutcome>,
+    onTestAllKeys: () -> Unit,
+    onSimulateSecondOpen: () -> Unit,
+    onRunTanglishTests: () -> Unit,
     onCaptureScreenNow: () -> Unit,
     onClearHistory: () -> Unit,
     onCopyAllLogs: () -> Unit,
@@ -222,150 +264,288 @@ private fun DebugLogsTab(
     val clipboard = LocalClipboardManager.current
     val fmt = remember { SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()) }
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Button(
-                onClick = onCopyAllLogs,
-                colors = ButtonDefaults.buttonColors(containerColor = ArcCyan, contentColor = VoidObsidian),
-                modifier = Modifier.weight(1f).height(48.dp).testTag("copy_all_logs_button")
+    LazyColumn(
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier.fillMaxSize()
+    ) {
+        // Diagnostics Suite Card (Part 7: Test all keys, Simulate second open, 7 Tanglish Tests)
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = PanelSurface),
+                border = BorderStroke(1.dp, ArcCyan.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Copy All")
-            }
-            OutlinedButton(
-                onClick = onExportAllLogs,
-                modifier = Modifier.weight(1f).height(48.dp).testTag("export_logs_button")
-            ) {
-                Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Export")
-            }
-            if (commandLogs.isNotEmpty()) {
-                IconButton(
-                    onClick = onClearHistory,
-                    modifier = Modifier.size(48.dp).testTag("clear_logs_button")
-                ) {
-                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Clear logs", tint = CoralError)
-                }
-            }
-        }
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("SELF-TEST & SECOND-OPEN DIAGNOSTICS", style = MaterialTheme.typography.labelMedium, color = ArcCyan)
 
-        Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = onTestAllKeys,
+                            enabled = !isTestingAllKeys,
+                            colors = ButtonDefaults.buttonColors(containerColor = PanelElevated, contentColor = ArcCyan),
+                            border = BorderStroke(1.dp, ArcCyan.copy(alpha = 0.4f)),
+                            modifier = Modifier.weight(1f).height(44.dp).testTag("debug_test_all_keys_button")
+                        ) {
+                            if (isTestingAllKeys) {
+                                CircularProgressIndicator(modifier = Modifier.size(14.dp), color = ArcCyan, strokeWidth = 2.dp)
+                            } else {
+                                Icon(Icons.Rounded.Key, contentDescription = null, modifier = Modifier.size(16.dp))
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Test all keys", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
 
-        // Current Live Screen Filtered Node Tree Card
-        Card(
-            shape = RoundedCornerShape(14.dp),
-            colors = CardDefaults.cardColors(containerColor = PanelSurface),
-            border = BorderStroke(1.dp, GlassBorder),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(12.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "LIVE NODE TREE (${snapshot?.elements?.size ?: 0} nodes)",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = ArcCyan
-                    )
-                    Row {
-                        if (snapshot != null) {
-                            IconButton(
-                                onClick = { clipboard.setText(AnnotatedString(snapshot.toCompactPrompt())) },
-                                modifier = Modifier.size(36.dp)
-                            ) {
-                                Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy node tree", tint = ArcCyan, modifier = Modifier.size(16.dp))
+                        Button(
+                            onClick = onSimulateSecondOpen,
+                            enabled = !isSimulatingSecondOpen,
+                            colors = ButtonDefaults.buttonColors(containerColor = PanelElevated, contentColor = EmeraldActive),
+                            border = BorderStroke(1.dp, EmeraldActive.copy(alpha = 0.4f)),
+                            modifier = Modifier.weight(1f).height(44.dp).testTag("debug_simulate_second_open_button")
+                        ) {
+                            if (isSimulatingSecondOpen) {
+                                CircularProgressIndicator(modifier = Modifier.size(14.dp), color = EmeraldActive, strokeWidth = 2.dp)
+                            } else {
+                                Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Simulate 2nd open", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = onRunTanglishTests,
+                        modifier = Modifier.fillMaxWidth().height(44.dp).testTag("run_tanglish_tests_button")
+                    ) {
+                        Icon(Icons.Rounded.Translate, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Run 7 Tanglish Built-In Tests")
+                    }
+
+                    if (keyTestResults.isNotEmpty()) {
+                        Surface(shape = RoundedCornerShape(10.dp), color = PanelElevated, modifier = Modifier.fillMaxWidth()) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text("Key Health Check:", style = MaterialTheme.typography.labelSmall, color = ArcCyan)
+                                keyTestResults.forEach { res ->
+                                    Text(
+                                        text = "${if (res.passed) "✓" else "✗"} ${res.keyLabel} (${res.providerLabel}): ${res.detail}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (res.passed) EmeraldActive else CoralError
+                                    )
+                                }
                             }
                         }
-                        IconButton(
-                            onClick = onCaptureScreenNow,
-                            modifier = Modifier.size(36.dp).testTag("capture_live_nodes_button")
+                    }
+
+                    if (secondOpenReport != null) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = PanelElevated,
+                            border = BorderStroke(1.dp, if (secondOpenReport.succeeded) EmeraldActive.copy(alpha = 0.5f) else CoralError.copy(alpha = 0.5f)),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = "Capture screen nodes", tint = ArcCyan, modifier = Modifier.size(18.dp))
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = if (secondOpenReport.succeeded) "SECOND-OPEN SIMULATION PASSED (${secondOpenReport.latencyMs}ms)" else "SECOND-OPEN SIMULATION FAILED",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (secondOpenReport.succeeded) EmeraldActive else CoralError
+                                )
+                                secondOpenReport.steps.forEach { st ->
+                                    Text(st, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                                }
+                                if (secondOpenReport.detail.isNotBlank()) {
+                                    Text(
+                                        text = secondOpenReport.detail.take(360),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TextMuted
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (tanglishTestOutcomes.isNotEmpty()) {
+                        val passedCount = tanglishTestOutcomes.count { it.passed }
+                        Surface(shape = RoundedCornerShape(10.dp), color = PanelElevated, modifier = Modifier.fillMaxWidth()) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "TANGLISH SUITE: $passedCount / ${tanglishTestOutcomes.size} PASSED",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (passedCount == tanglishTestOutcomes.size) EmeraldActive else AmberWarning
+                                )
+                                tanglishTestOutcomes.forEach { out ->
+                                    Text(
+                                        text = "${if (out.passed) "✓" else "✗"} \"${out.input}\" ${out.detail}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (out.passed) EmeraldActive else CoralError
+                                    )
+                                }
+                            }
                         }
                     }
                 }
-                Text(
-                    text = snapshot?.toCompactPrompt() ?: "No screen snapshot captured yet. Tap Refresh or run a command.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = TextSecondary,
-                    maxLines = 5,
-                    overflow = TextOverflow.Ellipsis
-                )
             }
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
-
-        LazyColumn(
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxSize()
-        ) {
-            items(commandLogs, key = { it.id }) { log ->
-                var expanded by rememberSaveable(log.id) { mutableStateOf(false) }
-                Card(
-                    onClick = { expanded = !expanded },
-                    shape = RoundedCornerShape(14.dp),
-                    colors = CardDefaults.cardColors(containerColor = PanelSurface),
-                    border = BorderStroke(1.dp, if (log.succeeded) GlassBorder else CoralError.copy(alpha = 0.45f)),
-                    modifier = Modifier.fillMaxWidth()
+        // Export / Copy All / Clear
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = onCopyAllLogs,
+                    colors = ButtonDefaults.buttonColors(containerColor = ArcCyan, contentColor = VoidObsidian),
+                    modifier = Modifier.weight(1f).height(48.dp).testTag("copy_all_logs_button")
                 ) {
-                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Icon(
-                                    imageVector = if (log.succeeded) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
-                                    contentDescription = null,
-                                    tint = if (log.succeeded) EmeraldActive else CoralError,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Text(
-                                    text = "${fmt.format(Date(log.timestamp))} • ${log.durationMs}ms",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = TextMuted
-                                )
-                            }
-                            Icon(
-                                imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                contentDescription = if (expanded) "Collapse" else "Expand",
-                                tint = TextSecondary
-                            )
-                        }
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Copy All")
+                }
+                OutlinedButton(
+                    onClick = onExportAllLogs,
+                    modifier = Modifier.weight(1f).height(48.dp).testTag("export_logs_button")
+                ) {
+                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Export")
+                }
+                if (commandLogs.isNotEmpty()) {
+                    IconButton(
+                        onClick = onClearHistory,
+                        modifier = Modifier.size(48.dp).testTag("clear_logs_button")
+                    ) {
+                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Clear logs", tint = CoralError)
+                    }
+                }
+            }
+        }
 
-                        Text(log.commandText, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+        // Current Live Screen Filtered Node Tree Card
+        item {
+            Card(
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = PanelSurface),
+                border = BorderStroke(1.dp, GlassBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Text(
-                            text = "${log.engineUsed.ifBlank { "Engine" }} • ${log.activePackage}",
-                            style = MaterialTheme.typography.labelSmall,
+                            text = "LIVE NODE TREE (${snapshot?.elements?.size ?: 0} nodes)",
+                            style = MaterialTheme.typography.labelMedium,
                             color = ArcCyan
                         )
-
-                        if (!log.errorMessage.isNullOrBlank()) {
-                            Text(log.errorMessage, style = MaterialTheme.typography.bodySmall, color = CoralError)
+                        Row {
+                            if (snapshot != null) {
+                                IconButton(
+                                    onClick = { clipboard.setText(AnnotatedString(snapshot.toCompactPrompt())) },
+                                    modifier = Modifier.size(36.dp)
+                                ) {
+                                    Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy node tree", tint = ArcCyan, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                            IconButton(
+                                onClick = onCaptureScreenNow,
+                                modifier = Modifier.size(36.dp).testTag("capture_live_nodes_button")
+                            ) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = "Capture screen nodes", tint = ArcCyan, modifier = Modifier.size(18.dp))
+                            }
                         }
+                    }
+                    Text(
+                        text = snapshot?.toCompactPrompt() ?: "No screen snapshot captured yet. Tap Refresh or run a command.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSecondary,
+                        maxLines = 5,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
 
-                        if (expanded) {
-                            DebugPayloadBlock("Filtered Node Tree", log.filteredNodeTree) {
-                                clipboard.setText(AnnotatedString(log.filteredNodeTree))
+        // Last 100 Command Logs with Raw ASR + Lang, Normalized Text, Plan JSON, Key/Model, Candidates & Step Timeline
+        items(commandLogs, key = { it.id }) { log ->
+            var expanded by rememberSaveable(log.id) { mutableStateOf(false) }
+            Card(
+                onClick = { expanded = !expanded },
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = PanelSurface),
+                border = BorderStroke(1.dp, if (log.succeeded) GlassBorder else CoralError.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(
+                                imageVector = if (log.succeeded) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+                                contentDescription = null,
+                                tint = if (log.succeeded) EmeraldActive else CoralError,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "${fmt.format(Date(log.timestamp))} • ${log.durationMs}ms • [${log.detectedLanguage}]",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = TextMuted
+                            )
+                        }
+                        Icon(
+                            imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = if (expanded) "Collapse" else "Expand",
+                            tint = TextSecondary
+                        )
+                    }
+
+                    Text(log.commandText, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+                    Text(
+                        text = buildString {
+                            append(log.engineUsed.ifBlank { "Engine" })
+                            if (log.keyUsedLabel.isNotBlank()) append(" • Key: ${log.keyUsedLabel}")
+                            if (log.modelUsed.isNotBlank()) append(" (${log.modelUsed})")
+                            append(" • ${log.activePackage}")
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ArcCyan
+                    )
+
+                    if (!log.errorMessage.isNullOrBlank()) {
+                        Text(log.errorMessage, style = MaterialTheme.typography.bodySmall, color = CoralError)
+                    }
+
+                    if (expanded) {
+                        if (log.rawRecognizedText.isNotBlank() || log.normalizedText.isNotBlank()) {
+                            DebugPayloadBlock(
+                                title = "ASR & Tanglish Normalization (${log.detectedLanguage})",
+                                body = "Raw: ${log.rawRecognizedText}\nNormalized: ${log.normalizedText}"
+                            ) {
+                                clipboard.setText(AnnotatedString("${log.rawRecognizedText} -> ${log.normalizedText}"))
                             }
-                            DebugPayloadBlock("JSON Sent to LLM", log.sentPromptJson) {
-                                clipboard.setText(AnnotatedString(log.sentPromptJson))
-                            }
-                            DebugPayloadBlock("Action JSON Received", log.actionsJson) {
-                                clipboard.setText(AnnotatedString(log.actionsJson))
-                            }
-                            DebugPayloadBlock("Step Results", log.stepResultsText) {
-                                clipboard.setText(AnnotatedString(log.stepResultsText))
-                            }
+                        }
+                        DebugPayloadBlock("Candidates & User Choice", "${log.candidatesSummary}\nChoice: ${log.userChoice}".trim()) {
+                            clipboard.setText(AnnotatedString("${log.candidatesSummary}\n${log.userChoice}"))
+                        }
+                        DebugPayloadBlock("Step Timeline", log.stepTimelineText.ifBlank { log.stepResultsText }) {
+                            clipboard.setText(AnnotatedString(log.stepTimelineText.ifBlank { log.stepResultsText }))
+                        }
+                        DebugPayloadBlock("Plan JSON", log.planJson.ifBlank { log.actionsJson }) {
+                            clipboard.setText(AnnotatedString(log.planJson.ifBlank { log.actionsJson }))
+                        }
+                        DebugPayloadBlock("Filtered Node Tree", log.filteredNodeTree) {
+                            clipboard.setText(AnnotatedString(log.filteredNodeTree))
+                        }
+                        DebugPayloadBlock("Prompt JSON Sent", log.sentPromptJson) {
+                            clipboard.setText(AnnotatedString(log.sentPromptJson))
                         }
                     }
                 }
@@ -380,7 +560,7 @@ private fun DebugPayloadBlock(
     body: String,
     onCopy: () -> Unit
 ) {
-    if (body.isBlank()) return
+    if (body.isBlank() || body == "Choice:") return
     Surface(
         shape = RoundedCornerShape(10.dp),
         color = PanelElevated,
@@ -411,6 +591,8 @@ private fun SettingsAndOnboardingTab(
     readiness: SystemReadiness,
     settings: JarvisSettings,
     cachedAppCount: Int,
+    missingTtsLocale: String?,
+    onInstallTtsData: () -> Unit,
     onRequestPermissions: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onOpenOverlaySettings: () -> Unit,
@@ -421,6 +603,8 @@ private fun SettingsAndOnboardingTab(
     onOfflineOnlyChange: (Boolean) -> Unit,
     onConfirmSensitiveChange: (Boolean) -> Unit,
     onSkipConfirmTrustedChange: (Boolean) -> Unit,
+    onSkipAskStrongMatchChange: (Boolean) -> Unit,
+    onVoiceLanguageModeChange: (VoiceLanguageMode) -> Unit,
     onWakeSensitivityChange: (Float) -> Unit,
     onPreferOfflineSpeechChange: (Boolean) -> Unit,
     onSpeakResponsesChange: (Boolean) -> Unit,
@@ -447,25 +631,32 @@ private fun SettingsAndOnboardingTab(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Rounded.Security, contentDescription = null, tint = AmberWarning, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("SAFETY CONFIRMATIONS", style = MaterialTheme.typography.labelMedium, color = AmberWarning)
+                    Text("SAFETY & DISAMBIGUATION", style = MaterialTheme.typography.labelMedium, color = AmberWarning)
                 }
                 SettingsToggle(
                     title = "Confirm calls, messages, deletes & purchases",
-                    subtitle = "Jarvis asks \"Should I send this?\" by voice before executing sensitive actions",
+                    subtitle = "Asks \"Should I send this?\" / \"Anuppattuma boss?\" before executing sensitive actions",
                     checked = settings.confirmSensitiveActions,
                     tag = "confirm_sensitive_switch",
                     onCheckedChange = onConfirmSensitiveChange
                 )
                 SettingsToggle(
                     title = "Skip prompt for Trusted contacts & apps",
-                    subtitle = "Bypass voice confirmation when target contact alias or foreground app is marked Trusted",
+                    subtitle = "Bypass confirmation when target contact or app is marked Trusted",
                     checked = settings.skipConfirmForTrusted,
                     tag = "skip_trusted_switch",
                     onCheckedChange = onSkipConfirmTrustedChange
                 )
                 SettingsToggle(
-                    title = "Offline-First Rule Engine",
-                    subtitle = "Route simple commands (open app, calls, messages, flashlight, scroll) locally without internet",
+                    title = "Skip asking when 1 strong match (>0.85)",
+                    subtitle = "Automatically act without numbered disambiguation when a single match has high confidence",
+                    checked = settings.skipAskStrongMatch,
+                    tag = "skip_ask_strong_match_switch",
+                    onCheckedChange = onSkipAskStrongMatchChange
+                )
+                SettingsToggle(
+                    title = "Offline-First Simple Rules",
+                    subtitle = "Run simple single actions (open app, flashlight, call/SMS, volume) locally without cloud latency",
                     checked = settings.offlineFirstMode,
                     tag = "offline_first_switch",
                     onCheckedChange = onOfflineFirstChange
@@ -480,7 +671,7 @@ private fun SettingsAndOnboardingTab(
             }
         }
 
-        // Voice & Multi-Step Tuning
+        // Language & Voice Tuning
         Card(
             shape = RoundedCornerShape(18.dp),
             colors = CardDefaults.cardColors(containerColor = PanelSurface),
@@ -491,8 +682,49 @@ private fun SettingsAndOnboardingTab(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Rounded.Tune, contentDescription = null, tint = ArcCyan, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("VOICE & LOOP TUNING", style = MaterialTheme.typography.labelMedium, color = ArcCyan)
+                    Text("VOICE, LANGUAGE & LOOP TUNING", style = MaterialTheme.typography.labelMedium, color = ArcCyan)
                 }
+
+                Text("Voice Recognition Language Mode:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    VoiceLanguageMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = settings.voiceLanguageMode == mode,
+                            onClick = { onVoiceLanguageModeChange(mode) },
+                            label = { Text(mode.label) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = ArcCyan,
+                                selectedLabelColor = VoidObsidian,
+                                containerColor = PanelElevated,
+                                labelColor = TextSecondary
+                            )
+                        )
+                    }
+                }
+
+                if (missingTtsLocale != null) {
+                    OutlinedButton(
+                        onClick = onInstallTtsData,
+                        modifier = Modifier.fillMaxWidth().height(44.dp)
+                    ) {
+                        Icon(Icons.Rounded.RecordVoiceOver, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Download Missing $missingTtsLocale TTS Voice Pack")
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onInstallTtsData,
+                        modifier = Modifier.fillMaxWidth().height(42.dp)
+                    ) {
+                        Icon(Icons.Rounded.RecordVoiceOver, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Manage System TTS Voice Packs")
+                    }
+                }
+
                 Text("Wake Sensitivity (${(settings.wakeSensitivity * 100).roundToInt()}%)", style = MaterialTheme.typography.titleMedium)
                 Slider(
                     value = settings.wakeSensitivity,
@@ -516,15 +748,15 @@ private fun SettingsAndOnboardingTab(
                     colors = SliderDefaults.colors(thumbColor = ArcCyan, activeTrackColor = ArcCyan)
                 )
                 SettingsToggle(
-                    title = "Spoken Replies & Greeting",
-                    subtitle = "Speak \"I hear you, boss\" on wake & \"Done boss\" or error details after tasks",
+                    title = "Spoken Replies & Continuous Follow-up",
+                    subtitle = "Speak \"I hear you boss\" on wake & listen 8s for \"Next boss?\" after finishing",
                     checked = settings.speakResponses,
                     tag = "speak_responses_switch",
                     onCheckedChange = onSpeakResponsesChange
                 )
                 SettingsToggle(
                     title = "Prefer On-Device Speech Recognition",
-                    subtitle = "Falls back automatically if offline Android voice pack isn't installed",
+                    subtitle = "Falls back automatically to online ASR if offline pack isn't available",
                     checked = settings.preferOfflineSpeech,
                     tag = "prefer_offline_speech_switch",
                     onCheckedChange = onPreferOfflineSpeechChange
@@ -568,8 +800,8 @@ private fun SettingsAndOnboardingTab(
                 Text(
                     text = "Heap Used: ${memStats.first} MB / ${memStats.second} MB max\n" +
                         "Listening Mode: ${settings.listeningMode.title} • Apps Indexed: $cachedAppCount\n" +
-                        "Max Loop Steps: ${settings.maxStepsPerCommand} • API Timeout: 120s\n" +
-                        "TTS & Mic auto-release on idle; local LLM auto-unloads after 60s.",
+                        "Language Mode: ${settings.voiceLanguageMode.label} • Max Steps: ${settings.maxStepsPerCommand}\n" +
+                        "OkHttp shared pool (10s/15s planning/60s default/120s vision); local LLM unloads after 60s.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondary
                 )

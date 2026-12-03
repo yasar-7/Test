@@ -179,6 +179,23 @@ enum class AiProvider(
     }
 }
 
+enum class VoiceLanguageMode(
+    val label: String,
+    val primaryTag: String
+) {
+    AUTO("Auto (EN / Tanglish / TA)", "en-IN"),
+    TANGLISH("Tanglish (TA + EN)", "en-IN"),
+    ENGLISH("English (India)", "en-IN"),
+    TAMIL("Tamil (தமிழ்)", "ta-IN"),
+    HINDI("Hindi (हिन्दी)", "hi-IN");
+
+    companion object {
+        fun fromName(name: String?): VoiceLanguageMode {
+            return entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: AUTO
+        }
+    }
+}
+
 data class JarvisSettings(
     val listeningMode: ListeningMode = ListeningMode.BALANCED,
     val wakeSensitivity: Float = 0.65f,
@@ -203,7 +220,10 @@ data class JarvisSettings(
     val dailyPaidCallCap: Int = 25,
     val dailyPaidSpendLimitUsd: Float = 1.0f,
     val paidWarningConfirmed: Boolean = false,
-    val unknownPrefixNoticeAccepted: Boolean = false
+    val unknownPrefixNoticeAccepted: Boolean = false,
+    val raceModeEnabled: Boolean = false,
+    val skipAskStrongMatch: Boolean = true,
+    val voiceLanguageMode: VoiceLanguageMode = VoiceLanguageMode.AUTO
 )
 
 class JarvisPreferencesRepository(private val context: Context) {
@@ -232,6 +252,9 @@ class JarvisPreferencesRepository(private val context: Context) {
         val DAILY_PAID_SPEND_LIMIT = floatPreferencesKey("daily_paid_spend_limit_usd")
         val PAID_WARNING_CONFIRMED = booleanPreferencesKey("paid_warning_confirmed")
         val UNKNOWN_PREFIX_NOTICE_ACCEPTED = booleanPreferencesKey("unknown_prefix_notice_accepted")
+        val RACE_MODE_ENABLED = booleanPreferencesKey("race_mode_enabled")
+        val SKIP_ASK_STRONG_MATCH = booleanPreferencesKey("skip_ask_strong_match")
+        val VOICE_LANGUAGE_MODE = stringPreferencesKey("voice_language_mode")
     }
 
     val settings: Flow<JarvisSettings> = context.jarvisDataStore.data.map { prefs ->
@@ -259,7 +282,10 @@ class JarvisPreferencesRepository(private val context: Context) {
             dailyPaidCallCap = (prefs[Keys.DAILY_PAID_CALL_CAP] ?: 25).coerceIn(1, 500),
             dailyPaidSpendLimitUsd = (prefs[Keys.DAILY_PAID_SPEND_LIMIT] ?: 1.0f).coerceIn(0.1f, 100f),
             paidWarningConfirmed = prefs[Keys.PAID_WARNING_CONFIRMED] ?: false,
-            unknownPrefixNoticeAccepted = prefs[Keys.UNKNOWN_PREFIX_NOTICE_ACCEPTED] ?: false
+            unknownPrefixNoticeAccepted = prefs[Keys.UNKNOWN_PREFIX_NOTICE_ACCEPTED] ?: false,
+            raceModeEnabled = prefs[Keys.RACE_MODE_ENABLED] ?: false,
+            skipAskStrongMatch = prefs[Keys.SKIP_ASK_STRONG_MATCH] ?: true,
+            voiceLanguageMode = VoiceLanguageMode.fromName(prefs[Keys.VOICE_LANGUAGE_MODE])
         )
     }
 
@@ -370,5 +396,17 @@ class JarvisPreferencesRepository(private val context: Context) {
 
     suspend fun setUnknownPrefixNoticeAccepted(accepted: Boolean) {
         context.jarvisDataStore.edit { it[Keys.UNKNOWN_PREFIX_NOTICE_ACCEPTED] = accepted }
+    }
+
+    suspend fun setRaceModeEnabled(enabled: Boolean) {
+        context.jarvisDataStore.edit { it[Keys.RACE_MODE_ENABLED] = enabled }
+    }
+
+    suspend fun setSkipAskStrongMatch(enabled: Boolean) {
+        context.jarvisDataStore.edit { it[Keys.SKIP_ASK_STRONG_MATCH] = enabled }
+    }
+
+    suspend fun setVoiceLanguageMode(mode: VoiceLanguageMode) {
+        context.jarvisDataStore.edit { it[Keys.VOICE_LANGUAGE_MODE] = mode.name }
     }
 }

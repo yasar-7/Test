@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Application
 import android.app.NotificationManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -17,9 +18,14 @@ import com.example.JarvisApplication
 import com.example.accessibility.JarvisAccessibilityService
 import com.example.ai.EndpointErrorReport
 import com.example.ai.KeyDetectionOutcome
+import com.example.ai.KeyTestResult
 import com.example.ai.LocalLlmStatus
 import com.example.ai.LocalModelPreset
 import com.example.ai.ProviderProbeResult
+import com.example.ai.SecondOpenReport
+import com.example.ai.SmartScreenAnalyser
+import com.example.ai.TanglishNormalizer
+import com.example.ai.TanglishTestOutcome
 import com.example.data.local.AppPackageEntity
 import com.example.data.local.CommandLogEntity
 import com.example.data.local.ContactAliasEntity
@@ -30,15 +36,17 @@ import com.example.data.prefs.AuthStyle
 import com.example.data.prefs.JarvisSettings
 import com.example.data.prefs.KeyTier
 import com.example.data.prefs.ListeningMode
+import com.example.data.prefs.VoiceLanguageMode
 import com.example.service.JarvisForegroundService
 import com.example.state.JarvisLiveState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -81,6 +89,8 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     val apiKeys: StateFlow<List<ApiKeyEntry>> = app.apiKeyVault.keys
     val activeKeyId: StateFlow<String?> = app.apiKeyVault.activeKeyId
+    val isNetworkOnline: StateFlow<Boolean> = app.llmLayerManager.isOnline
+    val lastHealthCheckAtMs: StateFlow<Long> = app.llmLayerManager.lastHealthCheckAtMs
 
     val localLlmStatus: StateFlow<LocalLlmStatus> = app.localLlmEngine.status
     val localModelPresets: List<LocalModelPreset> = app.localLlmEngine.getPresets()
@@ -109,6 +119,24 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
     private val _manualSetupReport = MutableStateFlow<EndpointErrorReport?>(null)
     val manualSetupReport: StateFlow<EndpointErrorReport?> = _manualSetupReport.asStateFlow()
 
+    private val _keyTestResults = MutableStateFlow<List<KeyTestResult>>(emptyList())
+    val keyTestResults: StateFlow<List<KeyTestResult>> = _keyTestResults.asStateFlow()
+
+    private val _isTestingAllKeys = MutableStateFlow(false)
+    val isTestingAllKeys: StateFlow<Boolean> = _isTestingAllKeys.asStateFlow()
+
+    private val _secondOpenReport = MutableStateFlow<SecondOpenReport?>(null)
+    val secondOpenReport: StateFlow<SecondOpenReport?> = _secondOpenReport.asStateFlow()
+
+    private val _isSimulatingSecondOpen = MutableStateFlow(false)
+    val isSimulatingSecondOpen: StateFlow<Boolean> = _isSimulatingSecondOpen.asStateFlow()
+
+    private val _tanglishTestOutcomes = MutableStateFlow<List<TanglishTestOutcome>>(emptyList())
+    val tanglishTestOutcomes: StateFlow<List<TanglishTestOutcome>> = _tanglishTestOutcomes.asStateFlow()
+
+    private val _isRunningScreenTest = MutableStateFlow(false)
+    val isRunningScreenTest: StateFlow<Boolean> = _isRunningScreenTest.asStateFlow()
+
     data class PendingUnknownKeyDraft(
         val existingId: String?,
         val label: String,
@@ -124,19 +152,24 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         viewModelScope.launch {
+            app.llmLayerManager.ensureInitialized()
             app.appPackageRepo.ensureIndexed()
-            val s = app.prefsRepo.settings.first()
-            if (s.customGeminiApiKey.isNotBlank()) {
-                app.apiKeyVault.migrateLegacyKeyIfNeeded(
-                    legacyKey = s.customGeminiApiKey,
-                    legacyProvider = s.aiProvider,
-                    legacyModel = s.customModelId,
-                    legacyBaseUrl = s.customBaseUrl
-                )
-            }
             refreshInstalledLocalModels()
         }
+        viewModelScope.launch {
+            app.llmLayerManager.isOnline.collect { online ->
+                app.stateBus.setNetworkOnline(online)
+            }
+        }
         refreshReadiness()
+    }
+
+    fun onResume() {
+        refreshReadiness()
+        refreshInstalledLocalModels()
+        viewModelScope.launch {
+            app.llmLayerManager.onAppResume()
+        }
     }
 
     fun refreshReadiness() {
@@ -204,14 +237,97 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         app.commandCoordinator.stopCurrentTask()
     }
 
+    fun pauseTask() {
+        app.commandCoordinator.pauseExecution()
+    }
+
+    fun resumeTask() {
+        app.commandCoordinator.resumeExecution()
+    }
+
+    fun selectDisambiguationChoice(zeroBasedIndex: Int) {
+        app.commandCoordinator.selectDisambiguationOptionFromUi(zeroBasedIndex)
+    }
+
+    fun cancelDisambiguation() {
+        app.commandCoordinator.cancelDisambiguationFromUi()
+    }
+
     fun captureScreenNow() {
-        val service = JarvisAccessibilityService.instance
-        if (service != null) {
-            service.captureCompactScreen()
-        } else {
-            _indexBanner.value = "Enable Jarvis Accessibility Service first to inspect screen nodes."
+        testScreenAnalyserNow("")
+    }
+
+    fun testScreenAnalyserNow(queryTarget: String = "") {
+        viewModelScope.launch {
+            _isRunningScreenTest.value = true
+            try {
+                val analysis = withContext(Dispatchers.IO) {
+                    SmartScreenAnalyser.analyseScreen(
+                        accessibility = JarvisAccessibilityService.instance,
+                        forceFresh = true
+                    )
+                }
+                app.stateBus.updateSnapshot(analysis.snapshot)
+                val match = if (queryTarget.isNotBlank()) {
+                    SmartScreenAnalyser.findTarget(queryTarget.trim(), analysis.snapshot)
+                } else {
+                    null
+                }
+                val telemetry = SmartScreenAnalyser.buildLiveTelemetry(
+                    analysis = analysis,
+                    queryTarget = queryTarget.trim(),
+                    match = match,
+                    keyUsedLabel = "On-device",
+                    modelUsed = if (analysis.layerUsed == 2) "ML Kit Word OCR" else "A11y Fuzzy Matcher"
+                )
+                app.stateBus.updateLiveAnalysis(telemetry)
+                analysis.recycleBitmapIfUnused()
+                if (JarvisAccessibilityService.instance == null) {
+                    _indexBanner.value = "Enable Jarvis Accessibility Service first to inspect live screen UI."
+                }
+            } finally {
+                _isRunningScreenTest.value = false
+            }
         }
     }
+
+    fun testAllKeys() {
+        if (_isTestingAllKeys.value) return
+        viewModelScope.launch {
+            _isTestingAllKeys.value = true
+            try {
+                val results = app.llmLayerManager.testAllKeys()
+                _keyTestResults.value = results
+                val passCount = results.count { it.passed }
+                if (results.isEmpty()) {
+                    _apiKeyStatus.value = false to "No API keys saved to test."
+                } else {
+                    _apiKeyStatus.value = (passCount > 0) to
+                        "Tested ${results.size} key(s): $passCount healthy, ${results.size - passCount} failed."
+                }
+            } finally {
+                _isTestingAllKeys.value = false
+            }
+        }
+    }
+
+    fun simulateSecondOpen() {
+        if (_isSimulatingSecondOpen.value) return
+        viewModelScope.launch {
+            _isSimulatingSecondOpen.value = true
+            try {
+                _secondOpenReport.value = app.llmLayerManager.simulateSecondOpen()
+            } finally {
+                _isSimulatingSecondOpen.value = false
+            }
+        }
+    }
+
+    fun runTanglishTests() {
+        _tanglishTestOutcomes.value = TanglishNormalizer.runBuiltInTestSuite()
+    }
+
+    fun buildInstallTtsDataIntent(): Intent = app.ttsManager.buildInstallTtsDataIntent()
 
     fun refreshAppIndex() {
         viewModelScope.launch {
@@ -302,7 +418,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 _showUnknownPrefixNotice.value = true
                 return
             }
-            runUnknownPrefixProbe(existingId, label, trimmedKey, tierOverride, preferredModel)
+            runUnknownPrefixProbe(existingId, label, trimmedKey, tierOverride)
             return
         }
 
@@ -346,8 +462,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                 existingId = draft.existingId,
                 label = draft.label,
                 apiKey = draft.apiKey,
-                tierOverride = draft.tierOverride,
-                preferredModel = draft.preferredModel
+                tierOverride = draft.tierOverride
             )
         }
     }
@@ -361,8 +476,7 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         existingId: String?,
         label: String,
         apiKey: String,
-        tierOverride: KeyTier?,
-        preferredModel: String
+        tierOverride: KeyTier?
     ) {
         viewModelScope.launch {
             _isVerifyingKey.value = true
@@ -445,12 +559,15 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
                         tier = finalTier,
                         availableModels = res.models,
                         modelCapabilities = res.capabilities,
-                        enabled = true
+                        enabled = true,
+                        invalidKey = false,
+                        needsBilling = false,
+                        lastValidatedAtMs = System.currentTimeMillis()
                     ),
                     makeActive = true
                 )
                 app.apiKeyVault.updateModelsForKey(entry.id, res.models, res.fastModel, res.capabilities)
-                app.prefsRepo.setAiConfig(res.provider, apiKey, res.fastModel, res.baseUrl)
+                app.apiKeyVault.recordSuccess(entry.id, 300L)
                 _probeProgress.value = outcome.probeResults
                 _manualSetupReport.value = null
                 val paidTag = if (finalTier == KeyTier.PAID) " (PAID tier — used only if Allow paid APIs is ON)" else ""
@@ -516,12 +633,6 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectModelForKey(id: String, modelId: String) {
         app.apiKeyVault.updateSelectedModel(id, modelId)
-        val entry = apiKeys.value.firstOrNull { it.id == id }
-        if (entry != null && activeKeyId.value == id) {
-            viewModelScope.launch {
-                app.prefsRepo.setAiConfig(entry.provider, entry.apiKey, modelId, entry.customBaseUrl)
-            }
-        }
     }
 
     fun toggleKeyEnabled(id: String, enabled: Boolean) {
@@ -543,9 +654,6 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun deleteApiKey(id: String) {
         app.apiKeyVault.deleteKey(id)
-        if (app.apiKeyVault.keys.value.isEmpty()) {
-            viewModelScope.launch { app.prefsRepo.clearLegacyApiKey() }
-        }
         _apiKeyStatus.value = null
     }
 
@@ -607,19 +715,32 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
         return buildString {
             appendLine("=== JARVIS DEBUG REPORT (${logs.size} logs) ===")
-            appendLine("Phase: ${liveState.value.phase.label} | Accessibility: ${readiness.value.accessibilityEnabled}")
+            appendLine("Phase: ${liveState.value.phase.label} | Online: ${liveState.value.networkOnline} | Accessibility: ${readiness.value.accessibilityEnabled}")
             appendLine()
             logs.forEachIndexed { idx, log ->
                 appendLine("---- LOG #${idx + 1} [${fmt.format(Date(log.timestamp))}] (${log.durationMs}ms) ----")
                 appendLine("Command: ${log.commandText}")
-                appendLine("Engine: ${log.engineUsed} | Package: ${log.activePackage} | Succeeded: ${log.succeeded}")
+                if (log.rawRecognizedText.isNotBlank()) {
+                    appendLine("Raw ASR (${log.detectedLanguage}): ${log.rawRecognizedText}")
+                }
+                if (log.normalizedText.isNotBlank()) {
+                    appendLine("Normalized: ${log.normalizedText}")
+                }
+                appendLine("Engine: ${log.engineUsed} | Key: ${log.keyUsedLabel} | Model: ${log.modelUsed} | Pkg: ${log.activePackage} | Succeeded: ${log.succeeded}")
                 if (log.errorMessage != null) appendLine("Error: ${log.errorMessage}")
                 if (log.spokenReply.isNotBlank()) appendLine("Spoken Reply: ${log.spokenReply}")
-                if (log.stepResultsText.isNotBlank()) {
+                if (log.candidatesSummary.isNotBlank()) appendLine("Candidates: ${log.candidatesSummary}")
+                if (log.userChoice.isNotBlank()) appendLine("User Choice: ${log.userChoice}")
+                if (log.stepTimelineText.isNotBlank()) {
+                    appendLine("Step Timeline:\n${log.stepTimelineText}")
+                } else if (log.stepResultsText.isNotBlank()) {
                     appendLine("Step Results:\n${log.stepResultsText}")
                 }
                 if (log.filteredNodeTree.isNotBlank()) {
                     appendLine("Filtered Node Tree:\n${log.filteredNodeTree}")
+                }
+                if (log.planJson.isNotBlank()) {
+                    appendLine("Plan JSON:\n${log.planJson}")
                 }
                 if (log.sentPromptJson.isNotBlank()) {
                     appendLine("Prompt JSON Sent:\n${log.sentPromptJson}")
@@ -694,6 +815,18 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
 
     fun updateDailyPaidSpendLimitUsd(limitUsd: Float) {
         viewModelScope.launch { app.prefsRepo.setDailyPaidSpendLimitUsd(limitUsd) }
+    }
+
+    fun updateRaceModeEnabled(enabled: Boolean) {
+        viewModelScope.launch { app.prefsRepo.setRaceModeEnabled(enabled) }
+    }
+
+    fun updateSkipAskStrongMatch(enabled: Boolean) {
+        viewModelScope.launch { app.prefsRepo.setSkipAskStrongMatch(enabled) }
+    }
+
+    fun updateVoiceLanguageMode(mode: VoiceLanguageMode) {
+        viewModelScope.launch { app.prefsRepo.setVoiceLanguageMode(mode) }
     }
 
     private fun isAccessibilityEnabled(context: Context): Boolean {

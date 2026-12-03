@@ -7,8 +7,8 @@ data class WakeMatchResult(
 
 object WakePhraseMatcher {
     private val wakeRegexes = listOf(
-        Regex("\\b(?:hey|hi|ok|okay|yo|hello|a)\\s+(?:jarvis|jarvas|javis|jervis|garvis|jarves|charvis|service)\\b[,.!?\\s]*(.*)"),
-        Regex("\\b(?:jarvis|jarvas|javis|jervis|garvis|jarves)\\b[,.!?\\s]*(.*)")
+        Regex("\\b(?:hey|hi|ok|okay|yo|hello|a|dai)\\s+(?:jarvis|jarvas|javis|jervis|garvis|jarves|charvis|service)\\b[,.!?\\s]*(.*)"),
+        Regex("\\b(?:jarvis|jarvas|javis|jervis|garvis|jarves|ஜார்விஸ்)\\b[,.!?\\s]*(.*)")
     )
 
     fun match(hypotheses: List<String>): WakeMatchResult {

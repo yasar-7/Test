@@ -162,6 +162,7 @@ class JarvisForegroundService : Service() {
     private fun startWakeEngine() {
         val app = application as JarvisApplication
         app.stateBus.setServiceRunning(true)
+        app.llmLayerManager.startBackgroundHealthLoop(serviceScope)
 
         if (settingsCollectorJob?.isActive != true) {
             settingsCollectorJob = serviceScope.launch {
@@ -217,6 +218,7 @@ class JarvisForegroundService : Service() {
 
     private fun stopWakeEngine() {
         val app = application as? JarvisApplication
+        app?.llmLayerManager?.stopBackgroundHealthLoop()
         settingsCollectorJob?.cancel()
         settingsCollectorJob = null
         wakeEngine?.stop()

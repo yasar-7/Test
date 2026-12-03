@@ -18,15 +18,17 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.sqrt
 
 private const val TAG = "WakeWordEngine"
 
 /**
- * Tri-mode Wake Word Engine:
- * - ECO: Low-end devices. Ultra-light 1KB AudioRecord VAD + fast 2-frame onset + SpeechRecognizer check.
- * - BALANCED: Sharp screen-off listening. VAD triggers a 35-second hot continuous SpeechRecognizer window.
- * - PRO: Ultra-sharp always-hot continuous SpeechRecognizer with instant partial-result wake trigger.
+ * Tri-mode Wake Word Engine with strict AudioRecord release synchronization:
+ * - ECO: Low-end devices. Ultra-light 1KB AudioRecord VAD + fast onset + wake check.
+ * - BALANCED: Sharp screen-off listening. VAD triggers 35s continuous hot SpeechRecognizer window.
+ * - PRO: Always-hot continuous SpeechRecognizer with instant partial-result wake trigger.
+ * - Guarantees AudioRecord is stopped and released BEFORE greeting/command SpeechRecognizer opens.
  */
 class WakeWordEngine(
     private val context: Context,
@@ -38,10 +40,16 @@ class WakeWordEngine(
     private val onWakeDetected: suspend (trailingCommand: String) -> Unit
 ) {
     private val sampleRate = 16000
-    private val frameSamples = 512 // 32ms window -> 1KB buffer
+    private val frameSamples = 512
 
     @Volatile
     private var pausedForCommand = false
+
+    @Volatile
+    private var activeAudioRecord: AudioRecord? = null
+
+    @Volatile
+    private var audioHardwareActive = false
 
     private var monitorJob: Job? = null
 
@@ -55,14 +63,49 @@ class WakeWordEngine(
     fun stop() {
         monitorJob?.cancel()
         monitorJob = null
+        forceReleaseAudioRecord()
         stateBus.setAudioLevel(0f)
     }
 
     fun setPausedForCommand(paused: Boolean) {
         pausedForCommand = paused
         if (paused) {
+            forceReleaseAudioRecord()
             stateBus.setAudioLevel(0f)
         }
+    }
+
+    /**
+     * Stops wake AudioRecord cleanly and awaits hardware release before TTS/SpeechRecognizer opens.
+     */
+    suspend fun stopAndReleaseSynchronously() {
+        pausedForCommand = true
+        forceReleaseAudioRecord()
+        stateBus.setAudioLevel(0f)
+        withTimeoutOrNull(450L) {
+            while (audioHardwareActive) {
+                delay(20L)
+            }
+        }
+    }
+
+    @Synchronized
+    private fun forceReleaseAudioRecord() {
+        val rec = activeAudioRecord
+        activeAudioRecord = null
+        if (rec != null) {
+            try {
+                if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    rec.stop()
+                }
+            } catch (_: Exception) {
+            }
+            try {
+                rec.release()
+            } catch (_: Exception) {
+            }
+        }
+        audioHardwareActive = false
     }
 
     private suspend fun runLoop() {
@@ -70,7 +113,7 @@ class WakeWordEngine(
 
         while (currentCoroutineContext().isActive) {
             if (pausedForCommand) {
-                delay(150L)
+                delay(140L)
                 continue
             }
 
@@ -85,7 +128,6 @@ class WakeWordEngine(
 
             when (mode) {
                 ListeningMode.PRO -> {
-                    // PRO: Always-hot continuous SpeechRecognizer with instant partial-result match
                     runContinuousWakePass(timeoutMs = 7500L)
                 }
 
@@ -97,7 +139,6 @@ class WakeWordEngine(
                             continuousHotUntilMs = System.currentTimeMillis() + 35_000L
                         }
                     } else {
-                        // Rest in low-power VAD until speech sound arrives, then enter 35s hot window
                         val heardVoice = waitForVadSpeechOnset(requiredFrames = 2)
                         if (heardVoice && !pausedForCommand) {
                             continuousHotUntilMs = System.currentTimeMillis() + 35_000L
@@ -107,7 +148,6 @@ class WakeWordEngine(
                 }
 
                 ListeningMode.ECO -> {
-                    // ECO: Ultra-lightweight VAD gate + fast single wake check for budget hardware
                     val heardVoice = waitForVadSpeechOnset(requiredFrames = 2)
                     if (heardVoice && !pausedForCommand) {
                         runContinuousWakePass(timeoutMs = 4200L)
@@ -126,7 +166,7 @@ class WakeWordEngine(
         )
 
         if (outcome.matched && !pausedForCommand && currentCoroutineContext().isActive) {
-            pausedForCommand = true
+            stopAndReleaseSynchronously()
             try {
                 onWakeDetected(outcome.trailingCommand)
             } finally {
@@ -159,10 +199,11 @@ class WakeWordEngine(
                 delay(1200L)
                 return false
             }
-
+            activeAudioRecord = audioRecord
+            audioHardwareActive = true
             audioRecord.startRecording()
+
             while (currentCoroutineContext().isActive && !pausedForCommand) {
-                // Re-check if user switched to PRO mode while resting in VAD
                 if (modeProvider() == ListeningMode.PRO) {
                     return false
                 }
@@ -180,9 +221,8 @@ class WakeWordEngine(
                     lastUiEmit = now
                 }
 
-                // More sensitive threshold for sharp listening
                 val sens = sensitivityProvider().coerceIn(0.1f, 0.95f)
-                val threshold = 0.08f - (sens * 0.068f) // 0.015..0.073
+                val threshold = 0.08f - (sens * 0.068f)
                 val isSpeechBand = rmsNorm > threshold && zcr in 0.015f..0.42f
 
                 if (isSpeechBand) {
@@ -203,6 +243,7 @@ class WakeWordEngine(
             Log.e(TAG, "AudioRecord VAD error", e)
             delay(700L)
         } finally {
+            activeAudioRecord = null
             try {
                 audioRecord?.stop()
             } catch (_: Exception) {
@@ -211,6 +252,7 @@ class WakeWordEngine(
                 audioRecord?.release()
             } catch (_: Exception) {
             }
+            audioHardwareActive = false
         }
         return false
     }

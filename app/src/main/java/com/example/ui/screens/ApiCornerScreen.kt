@@ -77,6 +77,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.ai.EndpointErrorReport
+import com.example.ai.KeyTestResult
 import com.example.ai.LocalLlmStatus
 import com.example.ai.LocalModelPreset
 import com.example.ai.ProbeStatus
@@ -86,6 +87,7 @@ import com.example.data.prefs.ApiKeyEntry
 import com.example.data.prefs.ApiKeyVault
 import com.example.data.prefs.AuthStyle
 import com.example.data.prefs.JarvisSettings
+import com.example.data.prefs.KeyHealthStatus
 import com.example.data.prefs.KeyTier
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.ArcCyan
@@ -98,6 +100,8 @@ import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.VoidObsidian
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 @Composable
@@ -114,6 +118,9 @@ fun ApiCornerScreen(
     localModelPresets: List<LocalModelPreset>,
     installedLocalModels: List<File>,
     localLlmMessage: Pair<Boolean, String>?,
+    keyTestResults: List<KeyTestResult>,
+    isTestingAllKeys: Boolean,
+    isNetworkOnline: Boolean,
     onSubmitKeyForDetection: (
         existingId: String?,
         label: String,
@@ -135,6 +142,8 @@ fun ApiCornerScreen(
         tier: KeyTier,
         optionalModel: String
     ) -> Unit,
+    onTestAllKeys: () -> Unit,
+    onRaceModeChange: (Boolean) -> Unit,
     onTestSavedKey: (ApiKeyEntry) -> Unit,
     onRefreshModelsForKey: (ApiKeyEntry) -> Unit,
     onSelectActiveKey: (String) -> Unit,
@@ -680,6 +689,18 @@ fun ApiCornerScreen(
                 }
             }
 
+            // Part 1.4: Reliability Card (per-key health, avg latency, backup warning, Test all keys, Race mode)
+            ReliabilitySummaryCard(
+                apiKeys = apiKeys,
+                raceModeEnabled = settings.raceModeEnabled,
+                isNetworkOnline = isNetworkOnline,
+                isTestingAllKeys = isTestingAllKeys,
+                keyTestResults = keyTestResults,
+                onRaceModeChange = onRaceModeChange,
+                onTestAllKeys = onTestAllKeys,
+                onCopyResults = { txt -> clipboard.setText(AnnotatedString(txt)) }
+            )
+
             // Saved Multi-Key Vault (each entry has own priority, tier, usage, capability flags)
             if (apiKeys.isNotEmpty()) {
                 Text(
@@ -1031,6 +1052,39 @@ private fun SavedKeyCard(
                             )
                         }
                     }
+                    val status = entry.healthStatus()
+                    val statusColor = when (status) {
+                        KeyHealthStatus.HEALTHY -> EmeraldActive
+                        KeyHealthStatus.COOLING_DOWN -> AmberWarning
+                        KeyHealthStatus.INVALID,
+                        KeyHealthStatus.NEEDS_BILLING -> CoralError
+                        KeyHealthStatus.DISABLED -> TextMuted
+                    }
+                    val lastOkLabel = if (entry.lastSuccessAtMs > 0L) {
+                        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(entry.lastSuccessAtMs))
+                    } else {
+                        "never"
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Surface(shape = RoundedCornerShape(6.dp), color = statusColor.copy(alpha = 0.18f)) {
+                            Text(
+                                text = status.label.uppercase(Locale.US),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = statusColor,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                        Text(
+                            text = "Health ${entry.healthScore()}% • Avg ${entry.avgLatencyMs}ms • Last OK: $lastOkLabel",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                     Text(
                         text = "${entry.maskedKey()} • Today: ${entry.usageForToday()} calls • ${entry.resolvedBaseUrl()}",
                         style = MaterialTheme.typography.bodySmall,
@@ -1252,3 +1306,161 @@ private fun ApiErrorBox(message: String, onCopy: () -> Unit) {
         }
     }
 }
+
+@Composable
+private fun ReliabilitySummaryCard(
+    apiKeys: List<ApiKeyEntry>,
+    raceModeEnabled: Boolean,
+    isNetworkOnline: Boolean,
+    isTestingAllKeys: Boolean,
+    keyTestResults: List<KeyTestResult>,
+    onRaceModeChange: (Boolean) -> Unit,
+    onTestAllKeys: () -> Unit,
+    onCopyResults: (String) -> Unit
+) {
+    val healthyCount = apiKeys.count { it.enabled && !it.invalidKey && !it.needsBilling }
+    val fmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+
+    Card(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = PanelSurface),
+        border = BorderStroke(1.dp, if (healthyCount < 2) AmberWarning.copy(alpha = 0.55f) else GlassBorder),
+        modifier = Modifier.fillMaxWidth().testTag("reliability_card")
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("LLM RELIABILITY & RACE MODE", style = MaterialTheme.typography.labelMedium, color = ArcCyan)
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (isNetworkOnline) EmeraldActive.copy(alpha = 0.16f) else CoralError.copy(alpha = 0.16f)
+                ) {
+                    Text(
+                        text = if (isNetworkOnline) "NETWORK ONLINE" else "OFFLINE",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isNetworkOnline) EmeraldActive else CoralError,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            if (healthyCount < 2) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = AmberWarning.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Add a second provider key for backup. (Currently $healthyCount working key${if (healthyCount == 1) "" else "s"} — e.g. add Google Gemini + Groq or OpenRouter.)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AmberWarning,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+
+            if (apiKeys.isNotEmpty()) {
+                apiKeys.forEach { entry ->
+                    val status = entry.healthStatus()
+                    val sColor = when (status) {
+                        KeyHealthStatus.HEALTHY -> EmeraldActive
+                        KeyHealthStatus.COOLING_DOWN -> AmberWarning
+                        KeyHealthStatus.INVALID, KeyHealthStatus.NEEDS_BILLING -> CoralError
+                        KeyHealthStatus.DISABLED -> TextMuted
+                    }
+                    val lastOk = if (entry.lastSuccessAtMs > 0L) fmt.format(Date(entry.lastSuccessAtMs)) else "—"
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "${entry.label} (${entry.provider.label})",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "${status.label} • ${entry.avgLatencyMs}ms • OK:$lastOk • ${entry.usageForToday()} today",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = sColor
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text("Race Mode (Top 2 keys)", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+                    Text(
+                        text = "When latency matters, send planning to top 2 eligible keys in parallel; first valid JSON wins.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                }
+                Switch(
+                    checked = raceModeEnabled,
+                    onCheckedChange = onRaceModeChange,
+                    colors = SwitchDefaults.colors(checkedThumbColor = VoidObsidian, checkedTrackColor = ArcCyan),
+                    modifier = Modifier.testTag("race_mode_switch")
+                )
+            }
+
+            Button(
+                onClick = onTestAllKeys,
+                enabled = !isTestingAllKeys && apiKeys.isNotEmpty(),
+                colors = ButtonDefaults.buttonColors(containerColor = PanelElevated, contentColor = ArcCyan),
+                border = BorderStroke(1.dp, ArcCyan.copy(alpha = 0.5f)),
+                modifier = Modifier.fillMaxWidth().height(46.dp).testTag("test_all_keys_button")
+            ) {
+                if (isTestingAllKeys) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), color = ArcCyan, strokeWidth = 2.dp)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Testing all keys...")
+                } else {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Test all keys (${apiKeys.size})")
+                }
+            }
+
+            if (keyTestResults.isNotEmpty()) {
+                val summary = keyTestResults.joinToString("\n") { r ->
+                    val mark = if (r.passed) "✓ PASS" else "✗ FAIL"
+                    "$mark ${r.keyLabel} (${r.providerLabel} / ${r.selectedModel}): ${r.detail}"
+                }
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = PanelElevated,
+                    border = BorderStroke(1.dp, GlassBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("KEY TEST REPORT", style = MaterialTheme.typography.labelSmall, color = ArcCyan)
+                            IconButton(onClick = { onCopyResults(summary) }, modifier = Modifier.size(32.dp)) {
+                                Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy report", tint = ArcCyan, modifier = Modifier.size(15.dp))
+                            }
+                        }
+                        Text(summary, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                    }
+                }
+            }
+        }
+    }
+}
+

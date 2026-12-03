@@ -18,11 +18,15 @@ import com.example.ai.CompactUiNode
 import com.example.ai.JarvisActionType
 import com.example.ai.JarvisPlannedAction
 import com.example.ai.ScreenSnapshot
+import com.example.ai.SmartScreenAnalyser
 import com.example.data.repo.AppPackageRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.ArrayDeque
 import kotlin.coroutines.resume
 
@@ -35,14 +39,17 @@ class JarvisAccessibilityService : AccessibilityService() {
         var instance: JarvisAccessibilityService? = null
             private set
 
-        private const val MAX_INTERACTIVE_NODES = 65
-        private const val MAX_TRAVERSAL_NODES = 350
+        private const val MAX_INTERACTIVE_NODES = 75
+        private const val MAX_TRAVERSAL_NODES = 380
 
         private val SENSITIVE_FIELD_REGEX = Regex(
             "\\b(password|passcode|pin|mpin|otp|one.?time|verification.?code|cvv|cvc|card.?number|credit.?card|debit.?card|expiry|exp.?date|routing.?number|ssn|secret)\\b",
             RegexOption.IGNORE_CASE
         )
     }
+
+    private val _windowPackageFlow = MutableStateFlow("unknown")
+    private val _lastUiChangeAtFlow = MutableStateFlow(0L)
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -52,7 +59,20 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Keep event handling ultra-lightweight to keep background RAM low.
+        if (event == null) return
+        val pkg = event.packageName?.toString()
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                if (!pkg.isNullOrBlank()) {
+                    _windowPackageFlow.value = pkg
+                    SmartScreenAnalyser.invalidateTreeDeduplication()
+                }
+                _lastUiChangeAtFlow.value = System.currentTimeMillis()
+            }
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                _lastUiChangeAtFlow.value = System.currentTimeMillis()
+            }
+        }
     }
 
     override fun onInterrupt() {
@@ -67,6 +87,30 @@ class JarvisAccessibilityService : AccessibilityService() {
         (application as? JarvisApplication)?.stateBus?.setAccessibilityConnected(false)
     }
 
+    suspend fun awaitWindowChange(
+        expectedPackageOrLabel: String = "",
+        previousPkg: String = _windowPackageFlow.value,
+        timeoutMs: Long = 3500L
+    ): Boolean {
+        val targetLower = expectedPackageOrLabel.trim().lowercase()
+        val matched = withTimeoutOrNull(timeoutMs) {
+            _windowPackageFlow.first { current ->
+                if (current == "unknown" || current == packageName) return@first false
+                if (targetLower.isNotBlank()) {
+                    current.lowercase().contains(targetLower) || current != previousPkg
+                } else {
+                    current != previousPkg
+                }
+            }
+        }
+        if (matched != null) {
+            // Brief settle for target views inside the new window
+            delay(320L)
+            return true
+        }
+        return false
+    }
+
     private fun isForegroundAppAllowed(packageName: String): Boolean {
         val app = application as? JarvisApplication
         return if (app != null) {
@@ -77,14 +121,24 @@ class JarvisAccessibilityService : AccessibilityService() {
     }
 
     fun captureCompactScreen(): ScreenSnapshot {
+        val started = System.currentTimeMillis()
+        val dm = resources.displayMetrics
+        val screenW = dm.widthPixels.coerceAtLeast(1)
+        val screenH = dm.heightPixels.coerceAtLeast(1)
+
         val root = try {
             rootInActiveWindow
         } catch (e: Exception) {
             Log.e(TAG, "rootInActiveWindow failed", e)
             null
-        } ?: return ScreenSnapshot(packageName = "unknown", elements = emptyList())
+        } ?: return ScreenSnapshot(
+            packageName = _windowPackageFlow.value,
+            elements = emptyList(),
+            screenWidth = screenW,
+            screenHeight = screenH
+        )
 
-        val pkgName = root.packageName?.toString() ?: "unknown"
+        val pkgName = root.packageName?.toString() ?: _windowPackageFlow.value
 
         // Enforce App Access Manager strictly at the AccessibilityService boundary!
         if (!isForegroundAppAllowed(pkgName)) {
@@ -95,7 +149,11 @@ class JarvisAccessibilityService : AccessibilityService() {
             val blocked = ScreenSnapshot(
                 packageName = pkgName,
                 elements = emptyList(),
-                blockedByAppAccess = true
+                blockedByAppAccess = true,
+                treeHash = "blocked:$pkgName",
+                screenWidth = screenW,
+                screenHeight = screenH,
+                captureDurationMs = System.currentTimeMillis() - started
             )
             (application as? JarvisApplication)?.stateBus?.updateSnapshot(blocked)
             return blocked
@@ -123,10 +181,10 @@ class JarvisAccessibilityService : AccessibilityService() {
                         val isClickable = node.isClickable || node.isLongClickable || node.isCheckable
                         val isEditable = node.isEditable
                         val isScrollable = node.isScrollable
+                        val rawLabel = buildNodeLabel(node)
 
-                        if (hasValidBounds && (isClickable || isEditable || isScrollable)) {
-                            val label = buildNodeLabel(node)
-                            if (label.isNotBlank() || isEditable || isScrollable) {
+                        if (hasValidBounds && (isClickable || isEditable || isScrollable || rawLabel.isNotBlank())) {
+                            if (rawLabel.isNotBlank() || isEditable || isScrollable) {
                                 val shortClass = node.className?.toString()
                                     ?.substringAfterLast('.')
                                     ?: "View"
@@ -134,7 +192,7 @@ class JarvisAccessibilityService : AccessibilityService() {
                                     CompactUiNode(
                                         id = nextId++,
                                         classShort = shortClass,
-                                        label = label.ifBlank { shortClass },
+                                        label = rawLabel.ifBlank { shortClass },
                                         bounds = rect,
                                         clickable = isClickable,
                                         editable = isEditable,
@@ -177,15 +235,28 @@ class JarvisAccessibilityService : AccessibilityService() {
             }
         }
 
-        val snapshot = ScreenSnapshot(packageName = pkgName, elements = elements)
+        val hash = computeTreeHash(pkgName, elements)
+        val snapshot = ScreenSnapshot(
+            packageName = pkgName,
+            elements = elements,
+            treeHash = hash,
+            screenWidth = screenW,
+            screenHeight = screenH,
+            captureDurationMs = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+        )
         (application as? JarvisApplication)?.stateBus?.updateSnapshot(snapshot)
         return snapshot
     }
 
-    /**
-     * Always ignore password, PIN, OTP, CVV, and payment card fields so no sensitive
-     * values or labels ever leave the device.
-     */
+    private fun computeTreeHash(pkg: String, elements: List<CompactUiNode>): String {
+        var acc = pkg.hashCode().toLong()
+        for (el in elements.take(35)) {
+            acc = 31L * acc + el.label.hashCode()
+            acc = 31L * acc + el.bounds.left + el.bounds.top
+        }
+        return java.lang.Long.toHexString(acc)
+    }
+
     private fun isSensitiveField(node: AccessibilityNodeInfo): Boolean {
         if (node.isPassword) return true
 
@@ -276,10 +347,13 @@ class JarvisAccessibilityService : AccessibilityService() {
         (application as? JarvisApplication)?.stateBus?.updateSnapshot(snapshot)
     }
 
+    /**
+     * Captures display screenshot downscaled to MAX 1024px along largest edge for OCR/vision.
+     */
     suspend fun captureFallbackScreenshotWithMetrics(activePackage: String = "unknown"): ScreenshotWithMetrics? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
         if (!isForegroundAppAllowed(activePackage)) {
-            Log.i(TAG, "Skipping fallback screenshot: $activePackage is OFF in App Access Manager")
+            Log.i(TAG, "Skipping screenshot: $activePackage is OFF in App Access Manager")
             return null
         }
         return suspendCancellableCoroutine { cont ->
@@ -301,9 +375,10 @@ class JarvisAccessibilityService : AccessibilityService() {
                                 }
                                 val origW = hwBitmap.width.coerceAtLeast(1)
                                 val origH = hwBitmap.height.coerceAtLeast(1)
-                                val maxWidth = 720
-                                val scale = if (origW > maxWidth) {
-                                    maxWidth.toFloat() / origW.toFloat()
+                                val maxDim = 1024
+                                val largest = maxOf(origW, origH)
+                                val scale = if (largest > maxDim) {
+                                    maxDim.toFloat() / largest.toFloat()
                                 } else {
                                     1f
                                 }
@@ -351,6 +426,11 @@ class JarvisAccessibilityService : AccessibilityService() {
         }
     }
 
+    suspend fun tapAtCoordinates(x: Int, y: Int, longPress: Boolean = false): Boolean =
+        withContext(Dispatchers.Main) {
+            dispatchTap(x.toFloat().coerceAtLeast(1f), y.toFloat().coerceAtLeast(1f), if (longPress) 650L else 55L)
+        }
+
     suspend fun executeAction(
         planned: JarvisPlannedAction,
         snapshot: ScreenSnapshot,
@@ -372,10 +452,31 @@ class JarvisAccessibilityService : AccessibilityService() {
 
             when (planned.action) {
                 JarvisActionType.OPEN_APP -> {
+                    val prevPkg = _windowPackageFlow.value
                     val query = planned.target.ifBlank { planned.text }
                     val (ok, msg) = appRepo.launchApp(query)
+                    if (ok) {
+                        awaitWindowChange(expectedPackageOrLabel = query, previousPkg = prevPkg, timeoutMs = 3000L)
+                    }
                     ActionExecutionResult(planned, ok, msg)
                 }
+
+                JarvisActionType.WAIT_FOR -> {
+                    val ms = planned.text.toLongOrNull()?.coerceIn(400L, 6000L) ?: 3000L
+                    val target = planned.target.trim()
+                    val matched = awaitWindowChange(expectedPackageOrLabel = target, timeoutMs = ms)
+                    ActionExecutionResult(planned, true, if (matched) "Window active ($target)" else "Waited for $target")
+                }
+
+                JarvisActionType.SEARCH -> performUniversalSearch(planned, snapshot)
+
+                JarvisActionType.TAP_TEXT, JarvisActionType.CLICK -> performClick(planned, snapshot, longPress = false)
+
+                JarvisActionType.LONG_CLICK -> performClick(planned, snapshot, longPress = true)
+
+                JarvisActionType.SELECT_RESULT -> performSelectOrdinal(planned, snapshot)
+
+                JarvisActionType.CONFIRM -> performConfirm(planned, snapshot)
 
                 JarvisActionType.BACK -> {
                     val ok = performGlobalAction(GLOBAL_ACTION_BACK)
@@ -407,7 +508,7 @@ class JarvisAccessibilityService : AccessibilityService() {
                         val ok = performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
                         ActionExecutionResult(planned, ok, if (ok) "Captured screenshot" else "Screenshot failed")
                     } else {
-                        ActionExecutionResult(planned, false, "Screenshot action requires Android 9+")
+                        ActionExecutionResult(planned, false, "Screenshot requires Android 9+")
                     }
                 }
 
@@ -416,7 +517,7 @@ class JarvisAccessibilityService : AccessibilityService() {
                         val ok = performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
                         ActionExecutionResult(planned, ok, if (ok) "Locked screen" else "Lock screen failed")
                     } else {
-                        ActionExecutionResult(planned, false, "Lock screen action requires Android 9+")
+                        ActionExecutionResult(planned, false, "Lock screen requires Android 9+")
                     }
                 }
 
@@ -438,10 +539,6 @@ class JarvisAccessibilityService : AccessibilityService() {
                     ActionExecutionResult(planned, true, "Waited ${ms}ms")
                 }
 
-                JarvisActionType.CLICK -> performClick(planned, snapshot, longPress = false)
-
-                JarvisActionType.LONG_CLICK -> performClick(planned, snapshot, longPress = true)
-
                 JarvisActionType.TYPE -> performType(planned, snapshot)
 
                 JarvisActionType.SCROLL -> performScroll(planned, snapshot)
@@ -458,15 +555,119 @@ class JarvisAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * Universal in-app Search step:
+     * 1) Locate an existing editable search bar, or tap search/explore icon and wait for search field.
+     * 2) Focus & type query via ACTION_SET_TEXT.
+     * 3) Submit via ACTION_IME_ENTER (API 30+) or tapping top search suggestion / Go button.
+     */
+    private suspend fun performUniversalSearch(
+        planned: JarvisPlannedAction,
+        initialSnapshot: ScreenSnapshot
+    ): ActionExecutionResult {
+        val query = planned.text.ifBlank { planned.target }.trim()
+        if (query.isBlank()) {
+            return ActionExecutionResult(planned, false, "Search query is empty")
+        }
+
+        var workingSnap = initialSnapshot
+        var editableNode = workingSnap.elements.firstOrNull {
+            it.editable && (it.label.contains("search", true) || (it.viewId?.contains("search", true) == true))
+        } ?: workingSnap.elements.firstOrNull { it.editable }
+
+        if (editableNode == null) {
+            val searchMatch = SmartScreenAnalyser.findTarget("search", workingSnap)
+                ?: SmartScreenAnalyser.findTarget("explore", workingSnap)
+                ?: SmartScreenAnalyser.findTarget("find", workingSnap)
+            if (searchMatch != null && searchMatch.confidence >= 0.45f) {
+                tapAtCoordinates(searchMatch.x, searchMatch.y)
+                delay(650L)
+                workingSnap = captureCompactScreen()
+                editableNode = workingSnap.elements.firstOrNull { it.editable }
+            }
+        }
+
+        if (editableNode == null) {
+            return ActionExecutionResult(planned, false, "Could not open search input inside ${workingSnap.packageName}")
+        }
+
+        val typeResult = performType(
+            JarvisPlannedAction(JarvisActionType.TYPE, target = "#${editableNode.id}", text = query),
+            workingSnap
+        )
+        if (!typeResult.success) return typeResult
+
+        delay(450L)
+        // Try IME Enter submit on Android 11+
+        val root = rootInActiveWindow
+        val focused = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: editableNode.let { root?.let { r -> findLiveNodeMatching(r, it) } }
+        var submitted = false
+        if (focused != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            submitted = focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        }
+        if (focused != null && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            @Suppress("DEPRECATION")
+            focused.recycle()
+        }
+        if (root != null && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            @Suppress("DEPRECATION")
+            root.recycle()
+        }
+
+        if (!submitted) {
+            delay(400L)
+            val updated = captureCompactScreen()
+            val suggestion = SmartScreenAnalyser.findTarget(query, updated)
+                ?.takeIf { it.matchedNode?.editable != true && it.confidence >= 0.65f }
+            if (suggestion != null) {
+                tapAtCoordinates(suggestion.x, suggestion.y)
+            }
+        }
+        delay(500L)
+        return ActionExecutionResult(planned, true, "Searched \"$query\" inside app")
+    }
+
+    private suspend fun performSelectOrdinal(
+        planned: JarvisPlannedAction,
+        snapshot: ScreenSnapshot
+    ): ActionExecutionResult {
+        val targetMatch = SmartScreenAnalyser.selectOrdinalCandidate(planned.target.ifBlank { planned.text }, snapshot)
+            ?: return ActionExecutionResult(planned, false, "Could not locate result item \"${planned.target}\"")
+        val ok = tapAtCoordinates(targetMatch.x, targetMatch.y)
+        return ActionExecutionResult(
+            planned,
+            ok,
+            if (ok) "Selected ${targetMatch.label}" else "Failed to tap ${targetMatch.label}"
+        )
+    }
+
+    private suspend fun performConfirm(
+        planned: JarvisPlannedAction,
+        snapshot: ScreenSnapshot
+    ): ActionExecutionResult {
+        val target = planned.target.ifBlank { "send" }
+        val match = SmartScreenAnalyser.findTarget(target, snapshot)
+            ?: SmartScreenAnalyser.findTarget("post", snapshot)
+            ?: SmartScreenAnalyser.findTarget("confirm", snapshot)
+            ?: SmartScreenAnalyser.findTarget("ok", snapshot)
+            ?: return ActionExecutionResult(planned, false, "Confirm/send button not visible on screen")
+        val ok = tapAtCoordinates(match.x, match.y)
+        return ActionExecutionResult(
+            planned,
+            ok,
+            if (ok) "Confirmed (${match.matchedNode?.label ?: target})" else "Failed to tap confirm button"
+        )
+    }
+
     private suspend fun performClick(
         planned: JarvisPlannedAction,
         snapshot: ScreenSnapshot,
         longPress: Boolean
     ): ActionExecutionResult {
-        val targetNode = resolveCompactNode(planned.target, snapshot)
-        if (targetNode == null) {
-            return ActionExecutionResult(planned, false, "Element \"${planned.target}\" not found")
-        }
+        val resolvedById = resolveCompactNode(planned.target, snapshot)
+        val targetNode = resolvedById
+            ?: SmartScreenAnalyser.findTarget(planned.target, snapshot)?.matchedNode
+            ?: return ActionExecutionResult(planned, false, "Element \"${planned.target}\" not found")
 
         val liveRoot = rootInActiveWindow
         val liveMatch = liveRoot?.let { findLiveNodeMatching(it, targetNode) }
@@ -525,6 +726,7 @@ class JarvisAccessibilityService : AccessibilityService() {
         val textToType = planned.text
         val targetNode = if (planned.target.isNotBlank()) {
             resolveCompactNode(planned.target, snapshot)
+                ?: snapshot.elements.firstOrNull { it.editable }
         } else {
             snapshot.elements.firstOrNull { it.editable }
         }

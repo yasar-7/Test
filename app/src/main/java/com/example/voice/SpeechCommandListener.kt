@@ -8,11 +8,11 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.Log
+import com.example.data.prefs.VoiceLanguageMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.util.Locale
 import kotlin.coroutines.resume
 
 private const val TAG = "SpeechCommandListener"
@@ -24,11 +24,23 @@ data class WakeListenOutcome(
     val errorCode: Int? = null
 )
 
+private data class SingleRecogAttempt(
+    val text: String?,
+    val confidence: Float,
+    val error: String?
+)
+
 class SpeechCommandListener(private val context: Context) {
 
+    /**
+     * Listens for a voice command using default en-IN (or configured VoiceLanguageMode),
+     * automatically falling back to ta-IN on NO_MATCH or very low confidence in AUTO mode,
+     * and honoring partial results during the 8s window.
+     */
     suspend fun listenOnce(
         preferOffline: Boolean,
-        timeoutMs: Long = 9000L,
+        languageMode: VoiceLanguageMode = VoiceLanguageMode.AUTO,
+        timeoutMs: Long = 8000L,
         onRmsLevel: ((Float) -> Unit)? = null
     ): Result<String> = withContext(Dispatchers.Main) {
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
@@ -37,23 +49,66 @@ class SpeechCommandListener(private val context: Context) {
             )
         }
 
+        val primaryTag = languageMode.primaryTag
         val firstTry = runSingleRecognition(
             useOnDevice = preferOffline,
             preferOfflineExtra = preferOffline,
+            languageTag = primaryTag,
             timeoutMs = timeoutMs,
             onRmsLevel = onRmsLevel
         )
 
-        // If offline recognizer failed because no offline language pack is installed, fallback automatically
-        if (firstTry.isFailure && preferOffline) {
-            return@withContext runSingleRecognition(
+        if (!firstTry.text.isNullOrBlank()) {
+            // In AUTO mode, if recognizer confidence was very low (< 0.42f) or looks too short/garbled, retry ta-IN once
+            val looksUnclear = firstTry.confidence in 0.01f..0.41f &&
+                languageMode == VoiceLanguageMode.AUTO &&
+                primaryTag != "ta-IN"
+            if (!looksUnclear) {
+                return@withContext Result.success(firstTry.text)
+            }
+            val tamilFallback = runSingleRecognition(
                 useOnDevice = false,
                 preferOfflineExtra = false,
+                languageTag = "ta-IN",
                 timeoutMs = timeoutMs,
                 onRmsLevel = onRmsLevel
             )
+            return@withContext if (!tamilFallback.text.isNullOrBlank()) {
+                Result.success(tamilFallback.text)
+            } else {
+                Result.success(firstTry.text)
+            }
         }
-        firstTry
+
+        // Offline recognizer unavailable -> fallback online in primaryTag
+        if (preferOffline) {
+            val onlineRetry = runSingleRecognition(
+                useOnDevice = false,
+                preferOfflineExtra = false,
+                languageTag = primaryTag,
+                timeoutMs = timeoutMs,
+                onRmsLevel = onRmsLevel
+            )
+            if (!onlineRetry.text.isNullOrBlank()) {
+                return@withContext Result.success(onlineRetry.text)
+            }
+        }
+
+        // Auto fallback to Tamil recognizer when en-IN failed to catch utterance
+        if (languageMode == VoiceLanguageMode.AUTO && primaryTag == "en-IN") {
+            val tamilTry = runSingleRecognition(
+                useOnDevice = false,
+                preferOfflineExtra = false,
+                languageTag = "ta-IN",
+                timeoutMs = 5500L,
+                onRmsLevel = onRmsLevel
+            )
+            if (!tamilTry.text.isNullOrBlank()) {
+                return@withContext Result.success(tamilTry.text)
+            }
+        }
+
+        Result.failure(IllegalStateException(firstTry.error ?: "No speech detected."))
     }
 
     suspend fun listenForWakePhrase(
@@ -68,11 +123,11 @@ class SpeechCommandListener(private val context: Context) {
         val outcome = runWakeSession(
             useOnDevice = preferOffline,
             preferOfflineExtra = preferOffline,
+            languageTag = "en-IN",
             timeoutMs = timeoutMs,
             onRmsLevel = onRmsLevel
         )
 
-        // Automatic fallback if offline recognizer errored (e.g. offline pack missing)
         if (!outcome.matched && preferOffline && outcome.errorCode in listOf(
                 SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
                 SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,
@@ -84,6 +139,7 @@ class SpeechCommandListener(private val context: Context) {
             return@withContext runWakeSession(
                 useOnDevice = false,
                 preferOfflineExtra = false,
+                languageTag = "en-IN",
                 timeoutMs = timeoutMs,
                 onRmsLevel = onRmsLevel
             )
@@ -94,16 +150,17 @@ class SpeechCommandListener(private val context: Context) {
     private suspend fun runSingleRecognition(
         useOnDevice: Boolean,
         preferOfflineExtra: Boolean,
+        languageTag: String,
         timeoutMs: Long,
         onRmsLevel: ((Float) -> Unit)?
-    ): Result<String> {
+    ): SingleRecogAttempt {
         val recognizer = createBestRecognizer(useOnDevice)
-            ?: return Result.failure(IllegalStateException("Unable to create SpeechRecognizer."))
+            ?: return SingleRecogAttempt(null, 0f, "Unable to create SpeechRecognizer.")
 
         return try {
             var latestPartial = ""
-            val result = withTimeoutOrNull(timeoutMs) {
-                suspendCancellableCoroutine<Result<String>> { cont ->
+            val attempt = withTimeoutOrNull(timeoutMs) {
+                suspendCancellableCoroutine<SingleRecogAttempt> { cont ->
                     recognizer.setRecognitionListener(object : RecognitionListener {
                         override fun onReadyForSpeech(params: Bundle?) {}
                         override fun onBeginningOfSpeech() {}
@@ -120,21 +177,23 @@ class SpeechCommandListener(private val context: Context) {
                                 if (latestPartial.isNotBlank() &&
                                     (error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT || error == SpeechRecognizer.ERROR_NO_MATCH)
                                 ) {
-                                    cont.resume(Result.success(latestPartial))
+                                    cont.resume(SingleRecogAttempt(latestPartial, 0.55f, null))
                                 } else {
-                                    cont.resume(Result.failure(IllegalStateException(mapError(error))))
+                                    cont.resume(SingleRecogAttempt(null, 0f, mapError(error)))
                                 }
                             }
                         }
 
                         override fun onResults(results: Bundle?) {
                             val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            val scores = results?.getFloatArray(SpeechRecognizer.CONFIDENCE_SCORES)
                             val best = matches?.firstOrNull()?.trim().orEmpty().ifBlank { latestPartial }
+                            val conf = scores?.firstOrNull() ?: if (best.isNotBlank()) 0.8f else 0f
                             if (cont.isActive) {
                                 if (best.isNotEmpty()) {
-                                    cont.resume(Result.success(best))
+                                    cont.resume(SingleRecogAttempt(best, conf, null))
                                 } else {
-                                    cont.resume(Result.failure(IllegalStateException("No speech detected.")))
+                                    cont.resume(SingleRecogAttempt(null, 0f, "No speech detected."))
                                 }
                             }
                         }
@@ -153,7 +212,7 @@ class SpeechCommandListener(private val context: Context) {
                         override fun onEvent(eventType: Int, params: Bundle?) {}
                     })
 
-                    val intent = buildRecognizerIntent(preferOfflineExtra, maxResults = 3)
+                    val intent = buildRecognizerIntent(preferOfflineExtra, languageTag, maxResults = 3)
                     cont.invokeOnCancellation {
                         try {
                             recognizer.cancel()
@@ -163,14 +222,14 @@ class SpeechCommandListener(private val context: Context) {
                     recognizer.startListening(intent)
                 }
             }
-            result ?: if (latestPartial.isNotBlank()) {
-                Result.success(latestPartial)
+            attempt ?: if (latestPartial.isNotBlank()) {
+                SingleRecogAttempt(latestPartial, 0.55f, null)
             } else {
-                Result.failure(IllegalStateException("Listening timed out."))
+                SingleRecogAttempt(null, 0f, "Listening timed out.")
             }
         } catch (e: Exception) {
             Log.e(TAG, "Speech recognition error", e)
-            Result.failure(IllegalStateException(e.localizedMessage ?: "Speech recognition failed."))
+            SingleRecogAttempt(null, 0f, e.localizedMessage ?: "Speech recognition failed.")
         } finally {
             try {
                 recognizer.destroy()
@@ -182,6 +241,7 @@ class SpeechCommandListener(private val context: Context) {
     private suspend fun runWakeSession(
         useOnDevice: Boolean,
         preferOfflineExtra: Boolean,
+        languageTag: String,
         timeoutMs: Long,
         onRmsLevel: ((Float) -> Unit)?
     ): WakeListenOutcome {
@@ -245,8 +305,6 @@ class SpeechCommandListener(private val context: Context) {
                             if (partials.isNotEmpty()) {
                                 sawSpeech = true
                                 val hit = WakePhraseMatcher.match(partials)
-                                // If pure wake phrase matched in partial results, trigger immediately!
-                                // If user is still speaking a trailing command, wait briefly for final or short command.
                                 if (hit.matched && hit.trailingCommand.isEmpty() && cont.isActive) {
                                     try {
                                         recognizer.cancel()
@@ -266,7 +324,7 @@ class SpeechCommandListener(private val context: Context) {
                         override fun onEvent(eventType: Int, params: Bundle?) {}
                     })
 
-                    val intent = buildRecognizerIntent(preferOfflineExtra, maxResults = 5)
+                    val intent = buildRecognizerIntent(preferOfflineExtra, languageTag, maxResults = 5)
                     cont.invokeOnCancellation {
                         try {
                             recognizer.cancel()
@@ -288,13 +346,14 @@ class SpeechCommandListener(private val context: Context) {
         }
     }
 
-    private fun buildRecognizerIntent(preferOffline: Boolean, maxResults: Int): Intent {
+    private fun buildRecognizerIntent(preferOffline: Boolean, languageTag: String, maxResults: Int): Intent {
         return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(
                 RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                 RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
             )
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, languageTag)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, maxResults)
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOffline)
